@@ -1,0 +1,458 @@
+(function (root, make) {
+  const m = make();
+  if (typeof module === 'object' && module.exports) module.exports = m;
+  else root.BoardModel = m;
+})(this, function () {
+  const MACHINES = ['PC', 'Mac'];
+  const GATE_PICKS = ['approve', 'change', 'stop'];
+  const GATE_LABELS = { approve: 'Approve', change: 'Change', stop: 'Stop' };
+  const GATE_KINDS = ['gate1', 'gate2', 'mock'];
+  const STAGES = ['planning', 'queued', 'building', 'in review', 'ready to merge', 'merged, cleaning'];
+  const STAGE_TITLES = ['Planning', 'Queued', 'Building', 'Review', 'Ready', 'Merged'];
+  const STALE_MS = 1200000;
+  const SWITCH_SHOWN_MS = 600000;
+  const FABLE_OLD_MS = 1800000;
+  const SENT_TO = 'web board';
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  const plural = (n, one, many) => (n === 1 ? one : many);
+  const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+
+  function minutesSince(iso, nowMs) {
+    const at = Date.parse(iso);
+    if (!iso || Number.isNaN(at)) return null;
+    return Math.max(0, Math.floor((nowMs - at) / 60000));
+  }
+
+  function ageText(m) {
+    if (m === 0) return 'just now';
+    if (m < 60) return `${m} min`;
+    if (m < 1440) return `${Math.round(m / 60)} h`;
+    return `${Math.round(m / 1440)} d`;
+  }
+
+  function clockText(ms) {
+    const d = new Date(ms);
+    const h = d.getHours();
+    const mm = d.getMinutes();
+    return `${h % 12 === 0 ? 12 : h % 12}:${String(mm).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+  }
+
+  function resetText(iso, nowMs) {
+    const ms = Date.parse(iso);
+    if (!iso || Number.isNaN(ms)) return '';
+    const d = new Date(ms);
+    const h = d.getHours();
+    const mm = d.getMinutes();
+    const time = `${h % 12 === 0 ? 12 : h % 12}${mm === 0 ? '' : ':' + String(mm).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+    return d.toDateString() === new Date(nowMs).toDateString() ? time : `${DAYS[d.getDay()]} ${time}`;
+  }
+
+  function buildAnswer(item, machine, press, date, hex4) {
+    const words = String((press && press.words) || '').trim();
+    const pick = press && press.pick !== undefined && press.pick !== null && press.pick !== '' ? String(press.pick) : null;
+    const kind = item.kind;
+    const isGate = GATE_KINDS.includes(kind);
+    const isAsk = kind === 'question' || kind === 'own';
+    const doesNotFit = { error: 'That button does not fit this item.' };
+    if (isGate) {
+      if (pick === null || !GATE_PICKS.includes(pick)) return doesNotFit;
+      if (pick === 'change' && !words) return { error: 'Type what to change before sending.' };
+      if (pick !== 'change' && words) return { error: 'Send a pick or typed words, not both.' };
+    } else if (isAsk) {
+      if (pick !== null && !/^[A-Z]$/.test(pick) && !/^Q\d+ [A-Z](, Q\d+ [A-Z])*$/.test(pick)) return doesNotFit;
+      if (pick !== null && words) return { error: 'Send a pick or typed words, not both.' };
+      if (pick === null && !words) return { error: 'Type an answer before sending.' };
+    } else if (kind === 'waiting') {
+      if (pick !== null) return doesNotFit;
+      if (!words) return { error: 'Type an answer before sending.' };
+    } else {
+      return doesNotFit;
+    }
+    const tag = item.item.slice(item.item.indexOf('#') + 1);
+    let label = 'your answer';
+    if (isGate) label = GATE_LABELS[pick];
+    else if (pick !== null) label = pick;
+    const id = 'a' + date.toISOString().replace(/[-:T]/g, '').slice(0, 14) + '-' + hex4;
+    const record = {
+      id,
+      item: item.item,
+      kind,
+      repo: item.repo,
+      slug: item.slug ? item.slug : null,
+      qid: isAsk ? tag : null,
+      pick,
+      words: words ? words : null,
+      head: kind === 'gate2' ? item.head || null : null,
+      label,
+      at: date.toISOString(),
+      machine: SENT_TO,
+      for: machine,
+    };
+    return { record };
+  }
+
+  function stageIndexOf(stage) {
+    const i = STAGES.indexOf(stage);
+    return i < 0 ? 0 : i;
+  }
+
+  function prNumber(url) {
+    const m = /\/pull\/(\d+)/.exec(String(url || ''));
+    return m ? m[1] : '';
+  }
+
+  function latestWorker(run) {
+    const dated = (run.workers || []).filter((w) => w && w.at && w.text && !Number.isNaN(Date.parse(w.at)));
+    if (dated.length === 0) return null;
+    return dated.reduce((a, b) => (Date.parse(b.at) > Date.parse(a.at) ? b : a));
+  }
+
+  function workerAge(w, nowMs) {
+    const m = minutesSince(w.at, nowMs);
+    return m === null ? '' : ` · ${ageText(m)} ago`;
+  }
+
+  function healthMinutes(run, finding) {
+    const h = (run.health || []).find((x) => x && x.finding === finding);
+    return h && typeof h.minutes === 'number' ? h.minutes : null;
+  }
+
+  function stoppedPill(run, n) {
+    const status = run.status || {};
+    const who = status.role || 'worker';
+    switch (status.kind) {
+      case 'stalled':
+        return `No progress for ${n} min`;
+      case 'permission':
+        return 'Stuck at a permission prompt';
+      case 'gone':
+        return `${who} is gone`;
+      case 'error':
+        return `${who} stopped on an error`;
+      case 'blocked': {
+        const m = healthMinutes(run, 'BLOCKED');
+        return m === null ? 'Blocked' : `Blocked ${m} min`;
+      }
+      case 'quiet': {
+        const m = healthMinutes(run, 'QUIET');
+        return `Quiet ${m === null ? n : m} min`;
+      }
+      default:
+        return 'Stopped';
+    }
+  }
+
+  function progressPills(run) {
+    const p = run.progress;
+    const pills = [];
+    if (!p) return pills;
+    if (run.step === 10 && p.review) pills.push({ text: `Review round ${p.review.round} of ${p.review.cap}`, tone: 'info' });
+    if (p.ci) pills.push({ text: `CI ${p.ci.done} of ${p.ci.total} checks · ${p.ci.minutes} min`, tone: 'info' });
+    if (p.ci && p.ci.failed > 0 && p.ciFix) pills.push({ text: `${p.ci.failed} failed · fix ${p.ciFix.n} of ${p.ciFix.cap}`, tone: 'bad' });
+    if (p.note) pills.push({ text: p.note, tone: 'info' });
+    return pills;
+  }
+
+  function runDetails(run, nowMs) {
+    const details = [];
+    for (const w of run.workers || []) details.push({ term: w.role, text: `${w.text || ''}${w.at ? workerAge(w, nowMs) : ''}` });
+    if (run.attach) details.push({ term: 'attach', text: run.attach, copy: true });
+    if (run.pr) details.push({ term: 'pull request', text: `#${prNumber(run.pr)} on GitHub`, href: run.pr });
+    const pages = run.pages || {};
+    if (pages.plan) details.push({ term: 'plan page', text: 'Plan page', href: pages.plan });
+    if (pages.mock) details.push({ term: 'mock page', text: 'Mock page', href: pages.mock });
+    if (pages.evidence) details.push({ term: 'evidence page', text: 'Evidence page', href: pages.evidence });
+    if (run.reviewedHead) {
+      details.push({ term: 'review', text: run.reviewedHead.text });
+      for (const row of run.reviewedHead.rows || []) details.push({ term: '', text: String(row).trim() });
+    }
+    return details;
+  }
+
+  function runView(run, board, machine, ctx) {
+    const { nowMs, sentItems, stale, boardAtMs } = ctx;
+    const n = minutesSince(run.since, nowMs) ?? 0;
+    const idx = stageIndexOf(run.stage);
+    const pills = [];
+    const status = run.status || {};
+    let said = '';
+    let where = `${STAGE_TITLES[idx]} · step ${run.step}, ${run.stepLabel}`;
+    let mark = 'here';
+    if (run.live === 'you') {
+      const sent = sentItems.some((s) => s.repo === run.repo && s.slug === run.slug);
+      pills.push(sent ? { text: 'Answer sent', tone: 'info' } : { text: 'Needs you', tone: 'you' });
+      mark = 'you';
+    } else if (run.live === 'off') {
+      pills.push({ text: stoppedPill(run, n), tone: 'bad' });
+      mark = 'stall';
+    } else if (run.live === 'paused') {
+      pills.push({ text: 'Paused', tone: 'plain' });
+    } else if (run.live === 'done') {
+      pills.push({ text: `Merged ${ageText(n)} ago`, tone: 'ok' });
+      where = 'cleaning up';
+      mark = 'done';
+    } else if (status.kind === 'stalled') {
+      pills.push({ text: `No change for ${n} min`, tone: 'stall' });
+    }
+    pills.push(...progressPills(run));
+    if (stale) pills.push({ text: `Last seen ${clockText(boardAtMs)}`, tone: 'bad' });
+
+    const worker = latestWorker(run);
+    if (run.live === 'off') {
+      const last = worker || (run.workers || []).find((w) => w && w.text);
+      said = `Stopped ${n} min ago` + (last ? ` · last step: ${last.text}` : '');
+    } else if (worker) {
+      said = `${worker.role}: "${worker.text}"${workerAge(worker, nowMs)}`;
+    } else if (run.waitsFor) {
+      const label = String(run.waitsFor.label || '');
+      said = `${label.charAt(0).toUpperCase()}${label.slice(1)}: ${(run.waitsFor.files || []).join(', ')}`;
+    } else if (board.workerList === 'unread') {
+      said = `Worker list not read on the ${machine}`;
+    }
+
+    const strip = STAGES.map((_, i) => (i < idx ? 'done' : i === idx ? mark : ''));
+    const base = run.number === null || run.number === undefined ? machine : `#${run.number} · ${machine}`;
+    return {
+      key: `${run.key}@${machine}`,
+      runKey: run.key,
+      repo: run.repo,
+      slug: run.slug,
+      number: run.number === undefined ? null : run.number,
+      title: run.title,
+      machine,
+      live: run.live,
+      stage: run.stage,
+      stageIndex: idx,
+      stageTitle: STAGE_TITLES[idx],
+      step: run.step,
+      pills,
+      where,
+      said,
+      meta: base,
+      metaStopped: `${run.repo} · ${base}`,
+      strip,
+      details: runDetails(run, nowMs),
+      reviewedHead: run.reviewedHead || null,
+    };
+  }
+
+  function sentFor(entry, machine, pending, sentHere) {
+    const here = pending.find((p) => p.machine === machine && p.item === entry.item) || sentHere.find((p) => p.machine === machine && p.item === entry.item);
+    if (here) return { label: here.label, waitsFor: `the ${machine}` };
+    if (entry.sent) return { label: entry.sent.label, waitsFor: entry.holder || 'the supervisor' };
+    return null;
+  }
+
+  function windowOf(win, nowMs, red, amber) {
+    if (!isObject(win) || typeof win.percent !== 'number') return null;
+    const percent = Math.round(win.percent);
+    return { percent, resets: win.resetsAt ? resetText(win.resetsAt, nowMs) : '', level: percent >= red ? 'bad' : percent >= amber ? 'warn' : '' };
+  }
+
+  function fableOf(fable, nowMs) {
+    const w = windowOf(fable && { percent: fable.percent, resetsAt: fable.resetsAt }, nowMs, 95, 85);
+    if (!w) return null;
+    const readMs = Date.parse(fable.readAt);
+    let age = '';
+    if (!Number.isNaN(readMs) && nowMs - readMs > FABLE_OLD_MS) {
+      const m = Math.floor((nowMs - readMs) / 60000);
+      age = ` (${m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`} old)`;
+    }
+    return { ...w, age };
+  }
+
+  function accountCards(boards, machine, nowMs) {
+    const names = [];
+    for (const m of MACHINES) {
+      const a = boards[m] && boards[m].accounts;
+      if (!a || !Array.isArray(a.list)) continue;
+      for (const e of a.list) if (!names.includes(e.name)) names.push(e.name);
+    }
+    const cards = names.map((name) => {
+      const listing = MACHINES.filter((m) => {
+        const a = boards[m] && boards[m].accounts;
+        return a && Array.isArray(a.list) && a.list.some((e) => e.name === name);
+      });
+      const latest = listing.reduce((a, b) => (Date.parse(boards[b].accounts.at) > Date.parse(boards[a].accounts.at) ? b : a));
+      const entry = boards[latest].accounts.list.find((e) => e.name === name);
+      const inUseOn = MACHINES.filter((m) => boards[m] && boards[m].accounts && boards[m].accounts.active === name && listing.includes(m));
+      const fableFrom = inUseOn.filter((m) => boards[m].accounts.fable).reduce((a, b) => (a && Date.parse(boards[a].accounts.at) >= Date.parse(boards[b].accounts.at) ? a : b), null);
+      return {
+        name,
+        machines: listing,
+        where: listing.length === 2 ? 'PC and Mac' : `${listing[0]} only`,
+        inUseOn,
+        fiveHour: windowOf(entry.fiveHour, nowMs, 90, 80),
+        week: windowOf(entry.week, nowMs, 95, 85),
+        fable: fableFrom ? fableOf(boards[fableFrom].accounts.fable, nowMs) : null,
+      };
+    });
+    return machine === 'all' ? cards : cards.filter((c) => c.machines.includes(machine));
+  }
+
+  function accountLines(boards, machine, nowMs, switchShownMs) {
+    const lines = [];
+    for (const m of MACHINES) {
+      if (machine !== 'all' && machine !== m) continue;
+      const a = boards[m] && boards[m].accounts;
+      if (!a) continue;
+      const switchedMs = a.lastSwitch ? Date.parse(a.lastSwitch.at) : NaN;
+      if (a.lastSwitch && !Number.isNaN(switchedMs) && nowMs - switchedMs < switchShownMs) {
+        lines.push({ tone: 'warn', text: `${m} switched to ${a.lastSwitch.to} at ${clockText(switchedMs)} · new chats in Orca on the ${m} start on ${a.lastSwitch.to}` });
+      }
+      if (a.bothNear) lines.push({ tone: 'bad', text: `${m}: both accounts near their limits · paid usage on, up to your limit in Claude settings` });
+    }
+    return lines;
+  }
+
+  function computerStates(boards, nowMs, staleMs) {
+    return MACHINES.map((machine) => {
+      const board = boards[machine];
+      if (!board) return { machine, status: 'missing', stale: false, at: null, lines: [`The ${machine} has not reported yet.`] };
+      const atMs = Date.parse(board.at);
+      const lines = [];
+      let status = 'ok';
+      let stale = false;
+      if (board.error !== null && board.error !== undefined) {
+        status = 'error';
+        lines.push(`The ${machine} could not build its board: ${board.error}`);
+      }
+      if (!Number.isNaN(atMs) && nowMs - atMs > staleMs) {
+        stale = true;
+        if (status === 'ok') status = 'stale';
+        const minutes = Math.floor((nowMs - atMs) / 60000);
+        const count = (board.runs || []).length;
+        lines.push(`The ${machine} has not reported for ${minutes} minutes. Its ${count} ${plural(count, 'run', 'runs')} below show what it last said at ${clockText(atMs)}. Answers you send to ${machine} runs wait on GitHub until it is back.`);
+      }
+      return { machine, status, stale, at: board.at, lines };
+    });
+  }
+
+  function emptyModel(nowMs) {
+    return {
+      state: 'loading',
+      nowMs,
+      computers: [],
+      questions: [],
+      count: 0,
+      oldestMinutes: null,
+      runs: { stopped: [], repos: [], shown: 0, total: 0, repoCount: 0 },
+      allRuns: [],
+      accounts: { cards: [], lines: [] },
+      since: null,
+    };
+  }
+
+  function sinceOf(allRuns, seen, nowMs) {
+    if (!seen || !isObject(seen.runs)) return null;
+    let merged = 0;
+    let moved = 0;
+    let stopped = 0;
+    for (const r of allRuns) {
+      const was = seen.runs[r.key];
+      if (!was) continue;
+      if (r.stageIndex === 5) {
+        if (was.stageIndex !== 5) merged += 1;
+      } else if (r.stageIndex > was.stageIndex) moved += 1;
+      if (r.live === 'off' && was.live !== 'off') stopped += 1;
+    }
+    const minutes = Math.max(0, Math.floor((nowMs - seen.atMs) / 60000));
+    const head = `Since you looked ${ageText(minutes)} ago:`;
+    const text = merged + moved + stopped === 0 ? `${head} nothing changed.` : `${head} ${merged} ${merged === 1 ? 'run' : 'runs'} merged, ${moved} moved forward, ${stopped} stopped.`;
+    return { minutes, merged, moved, stopped, text };
+  }
+
+  function mergeBoards(input) {
+    const { boards, pending = [], sentHere = [], machine = 'all', nowMs, seen = null, staleMs = STALE_MS, switchShownMs = SWITCH_SHOWN_MS } = input;
+    if (boards === null || boards === undefined) return emptyModel(nowMs);
+    const computers = computerStates(boards, nowMs, staleMs);
+    const staleOf = (m) => computers.find((c) => c.machine === m).stale;
+    const questions = [];
+    for (const m of MACHINES) {
+      const board = boards[m];
+      if (!board) continue;
+      for (const entry of board.inbox || []) {
+        const run = (board.runs || []).find((r) => r.repo === entry.repo && r.slug === entry.slug);
+        questions.push({
+          ...entry,
+          key: `${entry.item}@${m}`,
+          machine: m,
+          minutes: minutesSince(entry.since, nowMs),
+          sent: sentFor(entry, m, pending, sentHere),
+          reviewedHead: run && run.reviewedHead ? run.reviewedHead : null,
+        });
+      }
+    }
+    const sinceMs = (q) => (q.since && !Number.isNaN(Date.parse(q.since)) ? Date.parse(q.since) : Infinity);
+    questions.sort((a, b) => (sinceMs(a) === sinceMs(b) ? (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) : sinceMs(a) < sinceMs(b) ? -1 : 1));
+
+    const allRuns = [];
+    for (const m of MACHINES) {
+      const board = boards[m];
+      if (!board) continue;
+      const sentItems = questions.filter((q) => q.machine === m && q.sent);
+      const stale = staleOf(m);
+      for (const run of board.runs || []) allRuns.push(runView(run, board, m, { nowMs, sentItems, stale, boardAtMs: Date.parse(board.at) }));
+    }
+    const kept = machine === 'all' ? allRuns : allRuns.filter((r) => r.machine === machine);
+    const keptQuestions = machine === 'all' ? questions : questions.filter((q) => q.machine === machine);
+    const stopped = kept.filter((r) => r.live === 'off').map((r) => ({ ...r, meta: r.metaStopped }));
+    const byRepo = new Map();
+    for (const r of kept) {
+      if (r.live === 'off') continue;
+      if (!byRepo.has(r.repo)) byRepo.set(r.repo, []);
+      byRepo.get(r.repo).push(r);
+    }
+    const repos = [...byRepo.keys()].sort().map((repo) => ({ repo, runs: byRepo.get(repo) }));
+    const unsent = keptQuestions.filter((q) => !q.sent);
+    const state = allRuns.length === 0 && questions.length === 0 ? 'empty' : unsent.length === 0 ? 'clear' : 'waiting';
+    return {
+      state,
+      nowMs,
+      machine,
+      computers,
+      questions: keptQuestions,
+      count: unsent.length,
+      oldestMinutes: unsent.length === 0 ? null : minutesSince(unsent[0].since, nowMs),
+      runs: { stopped, repos, shown: kept.length, total: allRuns.length, repoCount: repos.length },
+      allRuns,
+      accounts: { cards: accountCards(boards, machine, nowMs), lines: accountLines(boards, machine, nowMs, switchShownMs) },
+      since: sinceOf(allRuns, seen, nowMs),
+    };
+  }
+
+  function seenSnapshot(model, nowMs) {
+    const runs = {};
+    for (const r of model.allRuns) runs[r.key] = { stageIndex: r.stageIndex, live: r.live };
+    return { atMs: nowMs, runs };
+  }
+
+  function settleSent(sentHere, pending, boards) {
+    const kept = [];
+    for (const e of sentHere) {
+      const board = boards && boards[e.machine];
+      const entry = board ? (board.inbox || []).find((x) => x.item === e.item) : null;
+      if (board && !entry) continue;
+      const onBranch = pending.some((p) => p.machine === e.machine && p.item === e.item) || !!(entry && entry.sent);
+      if (onBranch) kept.push({ ...e, seenOnBranch: true });
+      else if (e.seenOnBranch && entry && !entry.sent) continue;
+      else kept.push({ ...e });
+    }
+    return kept;
+  }
+
+  return {
+    MACHINES,
+    STAGE_TITLES,
+    ageText,
+    clockText,
+    resetText,
+    minutesSince,
+    buildAnswer,
+    mergeBoards,
+    seenSnapshot,
+    settleSent,
+    plural,
+  };
+});

@@ -1,0 +1,853 @@
+(function (root, make) {
+  const m = make();
+  if (typeof module === 'object' && module.exports) module.exports = m;
+  else root.BoardView = m;
+})(this, function () {
+  const inNode = typeof module === 'object' && module.exports;
+  const Model = inNode ? require('./board-model.js') : globalThis.BoardModel;
+  const Api = inNode ? require('./board-api.js') : globalThis.BoardApi;
+
+  const ALLOWED_ATTRS = /^(class|id|href|target|rel|type|role|placeholder|autocomplete|hidden|disabled|src|alt|aria-[\w-]+|data-[\w-]+)$/;
+  const BOOLEAN_ATTRS = ['hidden', 'disabled'];
+  const SAFE_LINK = /^https:\/\/(claude\.ai|github\.com)\//;
+  const EVENTS = ['click', 'input', 'keydown', 'submit', 'toggle'];
+  const TOAST_MS = 3200;
+  const COPIED_MS = 1600;
+  const GATE_WORDS = { gate1: 'Gate 1', gate2: 'Gate 2', mock: 'Quick look' };
+  const GATE_PAGES = { gate1: 'Open plan page', gate2: 'Open evidence page', mock: 'Open mock page' };
+  const STOP_TAILS = { gate1: 'The plan is kept.', gate2: 'The pull request stays open.', mock: 'Nothing is built.' };
+  const SUMMARY_WORDS = { gate1: 'Gate 1 · plan', gate2: 'Gate 2 · merge', mock: 'Quick look' };
+  const KIND_WORDS = { gate1: 'Gate 1', gate2: 'Gate 2', mock: 'quick look', question: 'question', own: 'question', waiting: 'waiting' };
+  const NUMBER_WORDS = { 2: 'two' };
+
+  function node(tag, cls, text, kids, extra) {
+    return Object.assign({ tag, cls: cls || '', attrs: {}, text: text || '', kids: kids || [], on: {} }, extra || {});
+  }
+
+  const span = (cls, text) => node('span', cls, text);
+  const para = (cls, text) => node('p', cls, text);
+  const runs = (n) => `${n} ${Model.plural(n, 'run', 'runs')}`;
+  const isGate = (q) => q.kind === 'gate1' || q.kind === 'gate2' || q.kind === 'mock';
+
+  const groupName = (g, gi) => g.name || `Q${gi + 1}`;
+
+  function questionTitle(q) {
+    if (q.kind === 'gate1') return q.context ? `Approve the plan for "${q.context}"?` : q.title;
+    if (q.kind === 'gate2') return q.context ? `${q.title.replace(/\?\s*$/, '')}, "${q.context}"?` : q.title;
+    return q.title;
+  }
+
+  function shortTitle(q) {
+    return isGate(q) && q.context ? q.context : q.title;
+  }
+
+  function placeOf(q) {
+    return q.run === null || q.run === undefined ? q.repo : `${q.repo} #${q.run}`;
+  }
+
+  function metaLine(q) {
+    const age = q.minutes === null || q.minutes === undefined ? '' : Model.ageText(q.minutes);
+    if (isGate(q)) return `${GATE_WORDS[q.kind]} · ${placeOf(q)} · ${q.machine}${age ? ` · waiting ${age}` : ''}`;
+    return `${q.label} · ${placeOf(q)} · ${q.machine}${age ? ` · asked ${age} ago` : ''}`;
+  }
+
+  function inputIdOf(model, q) {
+    return `typed-${model.questions.indexOf(q)}`;
+  }
+
+  function onClick(name, payload) {
+    return { click: [name, payload] };
+  }
+
+  function button(cls, text, name, payload, attrs) {
+    return node('button', cls, text, [], { attrs: Object.assign({ type: 'button' }, attrs), on: onClick(name, payload) });
+  }
+
+  function keyScreen(ui) {
+    const kids = [
+      node('h1', '', 'This board needs a key'),
+      para('', 'Paste your GitHub board key. Make one on github.com under Settings, Developer settings, Fine-grained tokens: for the claude-global repository only, with Contents read and write. Nothing about your runs shows without it.'),
+      node('form', '', '', [
+        node('input', '', '', [], { attrs: { type: 'password', id: 'keyIn', 'aria-label': 'Board key', placeholder: 'Board key', autocomplete: 'off' } }),
+        node('button', 'btn-go', 'Open board', [], { attrs: { type: 'submit' } }),
+      ], { attrs: { id: 'keyForm' }, on: { submit: ['submitKey', null] } }),
+    ];
+    if (ui.keyAlert) kids.push(node('p', 'err', ui.keyAlert, [], { attrs: { id: 'keyErr', role: 'alert' } }));
+    return node('section', 'lone', '', kids);
+  }
+
+  function loadingScreen(ui) {
+    const skel = (cls) => node('i', cls || '');
+    return node('section', '', '', [
+      node('div', 'lone', '', [node('h1', '', 'Reading both computers'), para('', 'Waiting for GitHub.')].concat(ui.toolsLine ? [para('', ui.toolsLine)] : [])),
+      node('div', 'split', '', [
+        node('div', 'skel', '', [skel('tall'), skel('w60'), skel('w40')]),
+        node('div', 'skel', '', [skel('w40'), skel(), skel('w80'), skel(), skel('w60'), skel(), skel('w80')]),
+      ]),
+    ], { attrs: { 'aria-busy': 'true' } });
+  }
+
+  function emptyScreen(model) {
+    const missing = model.computers.find((c) => c.status === 'missing');
+    let reported;
+    if (missing) reported = `The ${missing.machine} has not reported yet.`;
+    else {
+      const oldest = Math.min(...model.computers.map((c) => Date.parse(c.at)));
+      reported = `Both computers reported ${Model.ageText(Math.max(0, Math.floor((model.nowMs - oldest) / 60000)))} ago.`;
+    }
+    return node('section', 'lone', '', [
+      node('h1', '', 'No runs are open'),
+      para('', 'Neither computer has a run going, so nothing can wait on you. Start one from a supervisor session.'),
+      node('div', 'row', '', [span('cmd', 'supervisor <repo>'), button('', 'Copy command', 'copyText', { id: 'command', text: 'supervisor <repo>' })]),
+      para('small', reported),
+    ]);
+  }
+
+  function accountBand(accounts) {
+    const win = (label, w, extra) => {
+      if (!w) return node('div', 'lim lim-none');
+      const cls = `lim${w.level ? ` ${w.level}` : ''}`;
+      return node('div', cls, '', [
+        span('lk', label),
+        node('b', '', `${w.percent}%`),
+        node('small', '', `${w.resets ? `resets ${w.resets}` : ''}${extra || ''}`),
+        node('span', 'meter', '', [node('i', '', '', [], { width: w.percent })]),
+      ]);
+    };
+    const cards = accounts.cards.map((c) => {
+      const h2kids = [node('em', '', c.where)];
+      if (c.inUseOn.length) h2kids.push(node('em', 'use', `in use on ${c.inUseOn.join(' and ')}`));
+      return node('article', `acct${c.inUseOn.length ? ' own' : ''}`, '', [
+        node('h2', '', c.name, h2kids),
+        win('5 hours', c.fiveHour),
+        win('Week', c.week),
+        win('Fable week', c.fable, c.fable ? c.fable.age : ''),
+      ]);
+    });
+    const lines = accounts.lines.map((l) => para(`switched${l.tone === 'bad' ? ' bad' : ''}`, l.text));
+    return node('section', 'acctband num', '', cards.concat(lines), { attrs: { 'aria-label': 'Account limits' } });
+  }
+
+  function header(model, ui) {
+    const n = model.count;
+    const h1 = n === 0 ? 'Nothing needs you' : n === 1 ? '1 thing needs you' : `${n} things need you`;
+    const oldest =
+      n === 0
+        ? para('', 'Every run is moving without you.')
+        : node('p', '', '', [span('', 'The oldest has waited '), node('b', '', Model.ageText(model.oldestMinutes === null ? 0 : model.oldestMinutes)), span('', '.')], { attrs: { id: 'oldest' } });
+    const ask = [node('div', 'count', String(n), [], { attrs: { 'aria-hidden': 'true' } }), node('div', '', '', [node('h1', '', h1), oldest].concat(model.since ? [para('', model.since.text)] : []))];
+    const seg = [['all', 'Both computers'], ['PC', 'PC'], ['Mac', 'Mac']].map(([value, label]) =>
+      button('', label, 'machine', value, { 'aria-pressed': String(ui.machine === value) }),
+    );
+    const secs = ui.pollSeconds || 10;
+    const line = ui.toolsLine ? ui.toolsLine : `Updated ${ui.updatedAt ? Model.clockText(ui.updatedAt) : ''}, checks every ${secs} seconds`;
+    return node('header', `since${n === 0 ? ' calm' : ''}`, '', [
+      node('div', 'ask', '', ask),
+      node('div', 'tools', '', [node('div', 'seg', '', seg, { attrs: { role: 'group', 'aria-label': 'Which computer' } }), span('', line)]),
+    ]);
+  }
+
+  function optionButton(opt, isRec, extra) {
+    const kids = [node('b', '', opt.letter), span('what', isRec ? `${opt.text} (recommended)` : opt.text)];
+    if (opt.next) kids.push(span('then', `Next: ${opt.next}`));
+    if (opt.knock) kids.push(span('then', `Knock-on: ${opt.knock}`));
+    return Object.assign(node('button', `opt${isRec ? ' rec' : ''}`, '', kids), extra);
+  }
+
+  function pictureNodes(q, ui) {
+    return (q.pictures || []).map((p) => {
+      if (p.tooBig) return node('figure', 'pic', '', [node('div', '', `${p.name} is too big to show here. Open it on the ${q.machine}.`)]);
+      const gone = node('figure', 'pic', '', [node('div', '', `${p.name} is no longer on the ${q.machine}.`)]);
+      if (p.missing || !p.file) return gone;
+      const state = ui.pictures ? ui.pictures[`machines/${q.machine}/${p.file}`] : undefined;
+      if (state === 'missing') return gone;
+      if (!state || state === 'loading') return node('figure', 'pic', '', [node('div', '', `Loading ${p.name}.`)]);
+      return node('figure', 'pic', '', [node('img', '', '', [], { attrs: { src: state, alt: p.name } }), node('figcaption', '', p.name)]);
+    });
+  }
+
+  function reviewedNodes(q) {
+    const head = q.reviewedHead;
+    if (q.kind !== 'gate2' || !head) return [];
+    const text = String(head.text);
+    const rows = (head.rows || []).map((r) => String(r).trim());
+    if (text.startsWith('✓')) return [node('ul', 'facts', '', [node('li', '', text.replace(/^✓\s*/, ''))].concat(rows.map((r) => node('li', '', r))))];
+    return [para('err', text)].concat(rows.map((r) => para('small mono sub', r)));
+  }
+
+  function typedNodes(model, ui, q, placeholder) {
+    const id = inputIdOf(model, q);
+    return [
+      node('div', 'typed', '', [
+        node('input', '', '', [], {
+          attrs: { type: 'text', id, 'aria-label': placeholder, placeholder, autocomplete: 'off' },
+          value: ui.typed && ui.typed[q.key] ? ui.typed[q.key] : '',
+          on: { input: ['type', q.key], keydown: ['typedKey', q.key] },
+        }),
+        button('', 'Send', 'sendTyped', q.key),
+      ]),
+    ];
+  }
+
+  function questionCard(model, ui, q, position, total) {
+    const kids = [
+      node('h2', '', questionTitle(q)),
+      node('div', 'meta', '', [span('pill p-you pos', `${position} of ${total} waiting`), span('mono sub', metaLine(q))]),
+    ];
+    if (q.context && !isGate(q) && (q.plain || []).length === 0) kids.push(para('', q.context));
+    for (const line of q.plain || []) kids.push(para('', line));
+    if ((q.body || []).length > 0) {
+      const openKey = `q:${q.key}`;
+      kids.push(
+        node('details', '', '', [node('summary', '', 'Read the full question')].concat(q.body.map((l) => para('', l))), {
+          open: !!(ui.openDetails && ui.openDetails[openKey]),
+          on: { toggle: ['details', openKey] },
+        }),
+      );
+    }
+    kids.push(...pictureNodes(q, ui));
+    reviewedNodes(q).forEach((x) => kids.push(x));
+    const groups = q.groups || [];
+    const picks = (ui.picks && ui.picks[q.key]) || {};
+    if (isGate(q)) {
+      kids.push(
+        node('div', 'row', '', [
+          button('btn-go', q.kind === 'gate2' ? 'Approve merge' : 'Approve', 'press', { key: q.key, press: { pick: 'approve' } }),
+          button('', 'Change', 'openChange', q.key),
+          button('btn-stop', 'Stop', 'openStop', q.key),
+        ]),
+      );
+      if (ui.typedOpen && ui.typedOpen[q.key]) typedNodes(model, ui, q, 'Say what to change').forEach((x) => kids.push(x));
+      if (ui.errors && ui.errors[q.key]) kids.push(node('p', 'err', ui.errors[q.key], [], { attrs: { role: 'alert' } }));
+      if (ui.confirm && ui.confirm[q.key]) {
+        const who = q.run === null || q.run === undefined ? 'this run' : `run #${q.run}`;
+        kids.push(
+          node('div', 'confirm', '', [
+            span('', `Stop ${who}? ${STOP_TAILS[q.kind]}`),
+            node('span', 'row', '', [button('btn-stop', 'Yes, stop it', 'press', { key: q.key, press: { pick: 'stop' } }), button('', 'Keep it going', 'keep', q.key)]),
+          ]),
+        );
+      }
+      if (q.page && q.page.href) kids.push(node('a', '', GATE_PAGES[q.kind], [], { attrs: { href: q.page.href } }));
+      return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key } });
+    }
+    if (q.kind === 'waiting') {
+      typedNodes(model, ui, q, 'Type your answer').forEach((x) => kids.push(x));
+    } else {
+      if (groups.length === 1) {
+        kids.push(
+          node('div', 'opts', '', groups[0].options.map((o) => optionButton(o, groups[0].recommend === o.letter, { on: onClick('press', { key: q.key, press: { pick: o.letter } }), attrs: { type: 'button' } }))),
+        );
+      } else if (groups.length > 1) {
+        groups.forEach((g, gi) => {
+          kids.push(node('h3', '', groupName(g, gi)));
+          kids.push(
+            node('div', 'opts', '', g.options.map((o) => optionButton(o, g.recommend === o.letter, { on: onClick('toggle', { key: q.key, group: gi, letter: o.letter }), attrs: { type: 'button', 'aria-pressed': String(picks[gi] === o.letter) } }))),
+          );
+        });
+        kids.push(button('btn-go', 'Send picks', 'sendPicks', q.key));
+      }
+      typedNodes(model, ui, q, groups.length > 0 ? 'Or type your own answer' : 'Type your answer').forEach((x) => kids.push(x));
+      if (ui.errors && ui.errors[q.key]) kids.push(node('p', 'err', ui.errors[q.key], [], { attrs: { role: 'alert' } }));
+      return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key } });
+    }
+    if (ui.errors && ui.errors[q.key]) kids.push(node('p', 'err', ui.errors[q.key], [], { attrs: { role: 'alert' } }));
+    return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key } });
+  }
+
+  function summaryOf(q) {
+    if (isGate(q)) return SUMMARY_WORDS[q.kind];
+    const groups = q.groups || [];
+    if (groups.length === 0) return 'Typed answer';
+    const count = groups.reduce((n, g) => n + g.options.length, 0);
+    const rec = groups.length === 1 ? groups[0].recommend : '';
+    return rec ? `${count} options, ${rec} recommended` : `${count} options`;
+  }
+
+  function nextRow(q) {
+    const age = q.minutes === null || q.minutes === undefined ? '' : ` · ${Model.ageText(q.minutes)}`;
+    const left = node('div', '', '', [
+      button('ttl', shortTitle(q), 'open', { key: q.key }),
+      span('sum', summaryOf(q)),
+      span('mono sub', `${KIND_WORDS[q.kind]} · ${placeOf(q)} · ${q.machine}${age}`),
+    ]);
+    const right = [];
+    if (isGate(q)) {
+      right.push(button('btn-go', 'Approve', 'press', { key: q.key, press: { pick: 'approve' } }));
+      right.push(button('', 'Change', 'open', { key: q.key, mode: 'change' }));
+      right.push(button('btn-stop', 'Stop', 'open', { key: q.key, mode: 'stop' }));
+    } else {
+      const groups = q.groups || [];
+      if (groups.length === 1 && groups[0].recommend) right.push(button('btn-go', `Pick ${groups[0].recommend}`, 'press', { key: q.key, press: { pick: groups[0].recommend } }));
+      right.push(button('', 'Read it', 'open', { key: q.key }));
+    }
+    return node('li', '', '', [left, node('div', 'row', '', right)]);
+  }
+
+  function desk(model, ui) {
+    const unsent = model.questions.filter((q) => !q.sent);
+    const kids = [];
+    const current = unsent.find((q) => q.key === ui.openKey) || unsent[0];
+    if (current) kids.push(questionCard(model, ui, current, unsent.indexOf(current) + 1, unsent.length));
+    else {
+      const moving = model.runs.shown - model.runs.stopped.length;
+      const k = model.runs.stopped.length;
+      const text = `${runs(moving)} ${Model.plural(moving, 'is', 'are')} moving without you${k > 0 ? `, ${k} ${Model.plural(k, 'has', 'have')} stopped` : ''}. This page will show a count the moment one stops to ask.`;
+      kids.push(node('section', 'clear', '', [node('h2', '', 'Your inbox is clear'), para('', text)], { attrs: { id: 'clear' } }));
+    }
+    const rest = unsent.filter((q) => q !== current);
+    if (rest.length > 0) {
+      const heading = rest.length === 1 ? 'Then this one' : `Then these ${NUMBER_WORDS[rest.length] || rest.length}`;
+      kids.push(node('section', 'next', '', [node('h2', '', heading, [], { attrs: { id: 'next-h' } }), node('ul', '', '', rest.map(nextRow))], { attrs: { id: 'next', 'aria-labelledby': 'next-h' } }));
+    }
+    const sent = model.questions.filter((q) => q.sent);
+    if (sent.length > 0) {
+      const rows = sent.map((q) => node('li', '', '', [span('', `${q.sent.label} · ${shortTitle(q)} · waiting for ${q.sent.waitsFor}`)]));
+      kids.push(node('section', 'sent', '', [node('h2', '', 'Sent', [], { attrs: { id: 'sent-h' } }), node('ul', '', '', rows, { attrs: { 'aria-live': 'polite' } })], { attrs: { id: 'sent', 'aria-labelledby': 'sent-h' } }));
+    }
+    return node('aside', 'desk', '', kids, { attrs: { 'aria-label': 'Your inbox' } });
+  }
+
+  function pillNode(p) {
+    const cls = { you: 'p-you', info: 'p-info', bad: 'p-bad', stall: 'p-stall', ok: 'p-ok', plain: '' }[p.tone] || '';
+    return span(`pill${cls ? ` ${cls}` : ''}`, p.text);
+  }
+
+  function detailRow(d, ui, runKey, i) {
+    const copyId = `${runKey}#${i}`;
+    let dd;
+    if (d.copy) {
+      dd = node('dd', 'row', '', [span('mono', d.text), button('btn-quiet', ui.copied === copyId ? 'Copied' : 'Copy', 'copyText', { id: copyId, text: d.text })]);
+    } else if (d.href) {
+      dd = node('dd', '', '', [node('a', '', d.text, [], { attrs: { href: d.href } })]);
+    } else dd = node('dd', '', d.text);
+    return [node('dt', '', d.term), dd];
+  }
+
+  function runNode(r, ui) {
+    const detailKids = [];
+    r.details.forEach((d, i) => detailRow(d, ui, r.key, i).forEach((x) => detailKids.push(x)));
+    const stage = `Stage ${r.stageIndex + 1} of 6, ${r.stageTitle}${r.live === 'off' ? ', stopped' : ''}`;
+    const kids = [
+      node('div', '', '', [node('h4', '', r.title), para('mono sub', r.meta)]),
+      node('div', '', '', [
+        node('ol', 'strip', '', r.strip.map((m) => node('li', m)), { attrs: { role: 'img', 'aria-label': stage } }),
+        node('p', 'where', '', r.pills.map(pillNode).concat([span('', ` ${r.where}`)])),
+      ]),
+    ];
+    if (r.said) kids.push(para('said', r.said));
+    kids.push(
+      node('details', 'more', '', [node('summary', '', 'Workers and links'), node('dl', '', '', detailKids)], {
+        open: !!(ui.openDetails && ui.openDetails[r.key]),
+        on: { toggle: ['details', r.key] },
+      }),
+    );
+    return node('article', 'run', '', kids, { attrs: { 'data-live': r.live } });
+  }
+
+  function stageKey() {
+    return node('div', 'run-key', '', [node('ol', 'key', '', Model.STAGE_TITLES.map((t) => node('li', '', t)), { attrs: { 'aria-label': 'The six stages, left to right' } })]);
+  }
+
+  function repoSection(title, rc, list, ui, cls, label) {
+    const attrs = label ? { 'aria-label': label } : {};
+    return node('section', cls, '', [node('h3', '', `${title} `, [span('rc', rc)]), stageKey()].concat(list.map((r) => runNode(r, ui))), { attrs });
+  }
+
+  function runsMain(model, ui) {
+    const r = model.runs;
+    const heading = model.machine === 'all' ? `${runs(r.shown)} across ${r.repoCount} ${Model.plural(r.repoCount, 'repo', 'repos')}` : `${r.shown} of ${r.total} runs, on the ${model.machine}`;
+    const legend = [['done', 'done'], ['here', 'here now'], ['you', 'waiting on you'], ['stall', 'stopped']].map(([cls, label]) => node('span', '', '', [node('i', `sw ${cls}`), span('', label)]));
+    const groups = [];
+    if (r.stopped.length > 0) groups.push(repoSection('Stopped', `${runs(r.stopped.length)} · not moving`, r.stopped, ui, 'repo stopped', 'Stopped runs'));
+    for (const g of r.repos) {
+      const need = g.runs.filter((x) => x.pills.some((p) => p.tone === 'you')).length;
+      const rc = `${runs(g.runs.length)}${need > 0 ? ` · ${need} ${Model.plural(need, 'needs', 'need')} you` : ''}`;
+      groups.push(repoSection(g.repo, rc, g.runs, ui, 'repo'));
+    }
+    return node('main', 'runs', '', [
+      node('div', 'runs-head', '', [node('h2', '', heading, [], { attrs: { id: 'shown' } }), node('p', 'key-note', '', legend)]),
+      node('div', 'repos', '', groups),
+    ], { attrs: { 'aria-label': 'Runs' } });
+  }
+
+  function boardScreen(model, ui) {
+    const kids = [];
+    if (model.accounts.cards.length > 0) kids.push(accountBand(model.accounts));
+    kids.push(header(model, ui));
+    for (const c of model.computers) {
+      if (c.lines.length > 0) kids.push(node('div', 'banner', '', c.lines.map((l) => para('', l)), { attrs: { role: 'alert' } }));
+    }
+    kids.push(node('div', 'split', '', [desk(model, ui), runsMain(model, ui)]));
+    return node('div', '', '', kids);
+  }
+
+  function viewTree(model, ui) {
+    const view = Object.assign({ hasKey: true, machine: 'all' }, ui);
+    const children = [];
+    if (!view.hasKey) children.push(keyScreen(view));
+    else if (model.state === 'loading') children.push(loadingScreen(view));
+    else if (model.state === 'empty') children.push(emptyScreen(model));
+    else children.push(boardScreen(model, view));
+    if (view.hasKey && view.toast) children.push(node('div', 'toast', view.toast, [], { attrs: { id: 'toast', role: 'status' } }));
+    return node('div', '', '', children, { attrs: { id: 'board' } });
+  }
+
+  function mount(parent, tree, actions, doc) {
+    const d = doc || document;
+    const isLink = tree.tag === 'a';
+    const href = tree.attrs && tree.attrs.href;
+    const safe = isLink && typeof href === 'string' && SAFE_LINK.test(href);
+    const el = d.createElement(isLink && !safe ? 'span' : tree.tag);
+    if (tree.cls) el.setAttribute('class', tree.cls);
+    if (tree.text) el.textContent = tree.text;
+    for (const name of Object.keys(tree.attrs || {})) {
+      const value = tree.attrs[name];
+      if (!ALLOWED_ATTRS.test(name) || name === 'class' || name === 'href') continue;
+      if (name === 'src' && !/^blob:/.test(String(value))) continue;
+      if (BOOLEAN_ATTRS.includes(name)) {
+        if (value) el.setAttribute(name, '');
+      } else el.setAttribute(name, String(value));
+    }
+    if (safe) {
+      el.setAttribute('href', href);
+      el.setAttribute('target', '_blank');
+      el.setAttribute('rel', 'noopener noreferrer');
+    }
+    if (typeof tree.value === 'string') el.value = tree.value;
+    if (typeof tree.open === 'boolean') el.open = tree.open;
+    if (typeof tree.width === 'number') el.style.width = `${Math.max(0, Math.min(100, tree.width))}%`;
+    for (const kid of tree.kids || []) mount(el, kid, actions, d);
+    for (const name of Object.keys(tree.on || {})) {
+      if (!EVENTS.includes(name)) continue;
+      const [action, payload] = tree.on[name];
+      el.addEventListener(name, (event) => {
+        if (actions && typeof actions[action] === 'function') actions[action](payload, event);
+      });
+    }
+    parent.appendChild(el);
+    return el;
+  }
+
+  function normalizeBoard(machine, parsed, nowMs) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { version: 1, machine, at: new Date(nowMs).toISOString(), error: 'the board file did not parse', workerList: 'unread', runs: [], inbox: [], accounts: null };
+    }
+    return Object.assign({}, parsed, {
+      runs: Array.isArray(parsed.runs) ? parsed.runs : [],
+      inbox: Array.isArray(parsed.inbox) ? parsed.inbox : [],
+      error: parsed.error === undefined ? null : parsed.error,
+      accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : null,
+    });
+  }
+
+  function createApp({ window, document, storage, fetch, config, now }) {
+    const url = new URL(window.location.href);
+    const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    const fake = local && url.searchParams.get('fake') === '1';
+    const apiConfig = Object.assign({}, config, { apiBase: fake ? url.origin : config.apiBase });
+    const state = {
+      api: null,
+      sha: null,
+      boards: null,
+      pending: [],
+      sentHere: [],
+      seen: null,
+      timer: null,
+      lastTree: null,
+      model: null,
+      sending: new Set(),
+      deferred: false,
+    };
+    const ui = {
+      hasKey: false,
+      keyAlert: null,
+      machine: 'all',
+      openKey: null,
+      confirm: {},
+      typedOpen: {},
+      typed: {},
+      picks: {},
+      errors: {},
+      toast: null,
+      copied: null,
+      openDetails: {},
+      updatedAt: null,
+      toolsLine: null,
+      pictures: {},
+      pollSeconds: Math.round(config.pollMs / 1000),
+    };
+    const pictureShas = {};
+    let focusId = null;
+    let toastTimer = null;
+    let copiedTimer = null;
+
+    const readKey = () => {
+      const k = storage.getItem(config.keyName);
+      return k && k.trim() ? k.trim() : null;
+    };
+
+    function buildApi() {
+      const key = readKey();
+      state.api = key ? Api.createApi({ key, fetch, config: apiConfig }) : null;
+      ui.hasKey = !!key;
+    }
+
+    function currentModel() {
+      return Model.mergeBoards({
+        boards: state.boards,
+        pending: state.pending,
+        sentHere: state.sentHere,
+        machine: ui.machine,
+        nowMs: now(),
+        seen: state.seen,
+        staleMs: config.staleMs,
+        switchShownMs: config.switchShownMs,
+      });
+    }
+
+    function currentQuestion(model) {
+      const unsent = model.questions.filter((q) => !q.sent);
+      return unsent.find((q) => q.key === ui.openKey) || unsent[0] || null;
+    }
+
+    function draw(force) {
+      const model = currentModel();
+      state.model = model;
+      loadPictures(model);
+      const tree = viewTree(model, ui);
+      const json = JSON.stringify(tree);
+      document.title = ui.hasKey && model.count > 0 ? `(${model.count}) Crew board` : 'Crew board';
+      if (json === state.lastTree) return;
+      const active = document.activeElement;
+      if (!force && active && /^typed-\d+$/.test(active.id || '')) {
+        state.deferred = true;
+        return;
+      }
+      state.deferred = false;
+      state.lastTree = json;
+      const keepId = focusId || (active && active.id) || null;
+      focusId = null;
+      const rootEl = document.getElementById('app');
+      rootEl.textContent = '';
+      mount(rootEl, tree, actions, document);
+      if (keepId) {
+        const target = document.getElementById(keepId);
+        if (target && typeof target.focus === 'function') {
+          target.focus();
+          if (typeof target.setSelectionRange === 'function' && typeof target.value === 'string') target.setSelectionRange(target.value.length, target.value.length);
+        }
+      }
+    }
+
+    async function loadPictures(model) {
+      const q = currentQuestion(model);
+      if (!q || !state.api || !state.sha) return;
+      for (const p of q.pictures || []) {
+        if (!p.file) continue;
+        const path = `machines/${q.machine}/${p.file}`;
+        if (pictureShas[path] === state.sha) continue;
+        pictureShas[path] = state.sha;
+        if (!ui.pictures[path]) ui.pictures[path] = 'loading';
+        let result;
+        try {
+          const blob = await state.api.readBlob(path, state.sha);
+          result = blob === null ? 'missing' : window.URL.createObjectURL(blob);
+        } catch (e) {
+          result = 'missing';
+        }
+        const old = ui.pictures[path];
+        if (typeof old === 'string' && old !== 'loading' && old !== 'missing') window.URL.revokeObjectURL(old);
+        ui.pictures[path] = result;
+        draw();
+      }
+    }
+
+    function saveSeen() {
+      if (!state.boards) return;
+      storage.setItem(config.seenName, JSON.stringify(Model.seenSnapshot(currentModel(), now())));
+    }
+
+    function schedule() {
+      if (state.timer !== null) window.clearTimeout(state.timer);
+      state.timer = null;
+      if (!state.api) return;
+      const wait = document.visibilityState === 'hidden' ? config.hiddenPollMs : config.pollMs;
+      state.timer = window.setTimeout(() => {
+        state.timer = null;
+        tick();
+      }, wait);
+    }
+
+    function refuseKey(message) {
+      if (state.timer !== null) window.clearTimeout(state.timer);
+      state.timer = null;
+      storage.removeItem(config.keyName);
+      state.api = null;
+      state.sha = null;
+      state.boards = null;
+      ui.hasKey = false;
+      ui.keyAlert = message || 'GitHub did not accept this key. Make a new one and paste it again.';
+      draw(true);
+    }
+
+    async function readBoards(sha) {
+      const boards = {};
+      for (const m of config.machines) {
+        const text = await state.api.readText(`machines/${m}/board.json`, sha);
+        if (text === null) boards[m] = null;
+        else {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(text);
+          } catch (e) {
+            parsed = null;
+          }
+          boards[m] = normalizeBoard(m, parsed, now());
+        }
+      }
+      const pending = [];
+      for (const m of config.machines) {
+        const files = await state.api.list(`answers/${m}`, sha);
+        for (const f of files) {
+          if (!f.name.endsWith('.json')) continue;
+          const text = await state.api.readText(f.path, sha);
+          if (text === null) continue;
+          let record = null;
+          try {
+            record = JSON.parse(text);
+          } catch (e) {
+            record = null;
+          }
+          if (record && typeof record.item === 'string') pending.push({ machine: m, item: record.item, label: typeof record.label === 'string' ? record.label : 'your answer' });
+        }
+      }
+      return { boards, pending };
+    }
+
+    async function tick() {
+      if (!state.api) return;
+      try {
+        const sha = await state.api.head();
+        if (sha !== state.sha || state.boards === null) {
+          const read = await readBoards(sha);
+          state.boards = read.boards;
+          state.pending = read.pending;
+          state.sentHere = Model.settleSent(state.sentHere, read.pending, read.boards);
+          state.sha = sha;
+        }
+        ui.updatedAt = now();
+        ui.toolsLine = null;
+        draw();
+      } catch (e) {
+        if (e && e.kind === 'key') {
+          refuseKey();
+          return;
+        }
+        if (e && e.kind === 'branch' && state.sha === null) {
+          refuseKey(`GitHub could not find ${config.owner}/${config.repo} with this key. Make a key for that repository and paste it again.`);
+          return;
+        }
+        ui.toolsLine = `Could not reach GitHub at ${Model.clockText(now())}; trying again.`;
+        draw();
+      }
+      schedule();
+    }
+
+    function hex4() {
+      const bytes = new Uint8Array(2);
+      window.crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function showToast(text) {
+      ui.toast = text;
+      if (toastTimer !== null) window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(() => {
+        ui.toast = null;
+        toastTimer = null;
+        draw();
+      }, TOAST_MS);
+    }
+
+    function questionOf(key) {
+      return state.model ? state.model.questions.find((q) => q.key === key) : null;
+    }
+
+    async function press(key, pressed) {
+      const q = questionOf(key);
+      if (!q || !state.api) return;
+      if (state.sending.has(key)) return;
+      const built = Model.buildAnswer(q, q.machine, pressed, new Date(now()), hex4());
+      if (built.error) {
+        ui.errors[key] = built.error;
+        draw(true);
+        return;
+      }
+      state.sending.add(key);
+      let result;
+      try {
+        result = await state.api.writeAnswer(q.machine, built.record);
+      } finally {
+        state.sending.delete(key);
+      }
+      if (result.ok) {
+        state.sentHere.push({ machine: q.machine, item: q.item, label: built.record.label, at: built.record.at, seenOnBranch: false });
+        delete ui.confirm[key];
+        delete ui.typedOpen[key];
+        delete ui.typed[key];
+        delete ui.picks[key];
+        delete ui.errors[key];
+        if (ui.openKey === key) ui.openKey = null;
+        showToast(`Sent "${built.record.label}".`);
+        draw(true);
+        return;
+      }
+      if (result.keyRefused) {
+        refuseKey();
+        return;
+      }
+      ui.openKey = key;
+      ui.errors[key] = result.status === 0 ? 'Not sent: GitHub could not be reached. Try again.' : `Not sent: GitHub answered ${result.status}. Try again.`;
+      draw(true);
+    }
+
+    function typedId(key) {
+      const q = questionOf(key);
+      return q ? inputIdOf(state.model, q) : null;
+    }
+
+    const actions = {
+      submitKey(_, event) {
+        if (event && event.preventDefault) event.preventDefault();
+        const input = document.getElementById('keyIn');
+        const value = input ? String(input.value).trim() : '';
+        if (!value) {
+          ui.keyAlert = 'Enter a key first.';
+          state.lastTree = null;
+          draw(true);
+          return;
+        }
+        input.value = '';
+        storage.setItem(config.keyName, value);
+        ui.keyAlert = null;
+        buildApi();
+        state.lastTree = null;
+        draw(true);
+        tick();
+      },
+      machine(value) {
+        ui.machine = value;
+        draw(true);
+      },
+      press(payload) {
+        return press(payload.key, payload.press);
+      },
+      open(payload) {
+        ui.openKey = payload.key;
+        if (payload.mode === 'change') {
+          ui.typedOpen[payload.key] = true;
+          focusId = typedId(payload.key);
+        }
+        if (payload.mode === 'stop') ui.confirm[payload.key] = true;
+        draw(true);
+      },
+      openChange(key) {
+        ui.typedOpen[key] = true;
+        focusId = typedId(key);
+        draw(true);
+      },
+      openStop(key) {
+        ui.confirm[key] = true;
+        draw(true);
+      },
+      keep(key) {
+        delete ui.confirm[key];
+        draw(true);
+      },
+      toggle(payload) {
+        const picks = ui.picks[payload.key] || {};
+        picks[payload.group] = picks[payload.group] === payload.letter ? undefined : payload.letter;
+        ui.picks[payload.key] = picks;
+        delete ui.errors[payload.key];
+        draw(true);
+      },
+      sendPicks(key) {
+        const q = questionOf(key);
+        if (!q) return;
+        const picks = ui.picks[key] || {};
+        if (q.groups.some((_, gi) => !picks[gi])) {
+          ui.errors[key] = 'Pick one option for each question.';
+          draw(true);
+          return;
+        }
+        return press(key, { pick: q.groups.map((g, gi) => `${groupName(g, gi)} ${picks[gi]}`).join(', ') });
+      },
+      type(key, event) {
+        ui.typed[key] = event && event.target ? event.target.value : '';
+        if (ui.errors[key]) {
+          delete ui.errors[key];
+          draw();
+        }
+      },
+      typedKey(key, event) {
+        if (event && event.key === 'Enter') return actions.sendTyped(key);
+      },
+      sendTyped(key) {
+        const q = questionOf(key);
+        if (!q) return;
+        const words = ui.typed[key] || '';
+        return press(key, isGate(q) ? { pick: 'change', words } : { words });
+      },
+      details(key, event) {
+        ui.openDetails[key] = !!(event && event.target && event.target.open);
+      },
+      copyText(payload) {
+        const done = () => {
+          ui.copied = payload.id;
+          draw(true);
+          if (copiedTimer !== null) window.clearTimeout(copiedTimer);
+          copiedTimer = window.setTimeout(() => {
+            ui.copied = null;
+            copiedTimer = null;
+            draw();
+          }, COPIED_MS);
+        };
+        const clip = window.navigator && window.navigator.clipboard;
+        if (clip && typeof clip.writeText === 'function') return clip.writeText(payload.text).then(done, () => undefined);
+      },
+    };
+
+    function start() {
+      buildApi();
+      try {
+        state.seen = JSON.parse(storage.getItem(config.seenName));
+      } catch (e) {
+        state.seen = null;
+      }
+      window.addEventListener('pagehide', saveSeen);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') saveSeen();
+        schedule();
+      });
+      draw();
+      if (state.api) return tick();
+      return Promise.resolve();
+    }
+
+    return { start, tick, draw, press, actions, ui, state, apiBase: apiConfig.apiBase };
+  }
+
+  if (!inNode && typeof document !== 'undefined' && document.getElementById('app') && globalThis.BoardConfig) {
+    createApp({
+      window,
+      document,
+      storage: window.localStorage,
+      fetch: (...args) => window.fetch(...args),
+      config: globalThis.BoardConfig,
+      now: () => Date.now(),
+    }).start();
+  }
+
+  return { viewTree, mount, createApp, questionTitle };
+});
