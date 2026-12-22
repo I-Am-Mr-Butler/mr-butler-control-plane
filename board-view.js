@@ -248,6 +248,11 @@
         kids.push(button('btn-go', 'Send picks', 'sendPicks', q.key));
       }
       typedNodes(model, ui, q, groups.length > 0 ? 'Or type your own answer' : 'Type your answer').forEach((x) => kids.push(x));
+      if (q.kind === 'question' && q.slug && q.takesPause) {
+        if (q.runPaused) kids.push(node('div', 'row', '', [span('', 'Paused')]));
+        else if (q.pause) kids.push(node('div', 'row', '', [span('', 'Pause sent · waiting for ' + q.pause.waitsFor)]));
+        else kids.push(node('div', 'row', '', [button('', 'Pause', 'pause', q.key)]));
+      }
       if (ui.errors && ui.errors[q.key]) kids.push(node('p', 'err', ui.errors[q.key], [], { attrs: { role: 'alert' } }));
       return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key } });
     }
@@ -712,6 +717,38 @@
       draw(true);
     }
 
+    async function pauseRun(key) {
+      const q = questionOf(key);
+      if (!q || !state.api) return;
+      if (state.sending.has(key)) return;
+      const built = Model.buildPause(q, q.machine, new Date(now()), hex4());
+      if (built.error) {
+        ui.errors[key] = built.error;
+        draw(true);
+        return;
+      }
+      state.sending.add(key);
+      let result;
+      try {
+        result = await state.api.writeAnswer(q.machine, built.record);
+      } finally {
+        state.sending.delete(key);
+      }
+      if (result.ok) {
+        state.sentHere.push({ machine: q.machine, item: built.record.item, label: 'Pause', at: built.record.at, seenOnBranch: false });
+        delete ui.errors[key];
+        showToast('Sent "Pause".');
+        draw(true);
+        return;
+      }
+      if (result.keyRefused) {
+        refuseKey();
+        return;
+      }
+      ui.errors[key] = result.status === 0 ? 'Not sent: GitHub could not be reached. Try again.' : `Not sent: GitHub answered ${result.status}. Try again.`;
+      draw(true);
+    }
+
     function typedId(key) {
       const q = questionOf(key);
       return q ? inputIdOf(state.model, q) : null;
@@ -742,6 +779,9 @@
       },
       press(payload) {
         return press(payload.key, payload.press);
+      },
+      pause(key) {
+        return pauseRun(key);
       },
       open(payload) {
         ui.openKey = payload.key;

@@ -92,6 +92,27 @@
     return { record };
   }
 
+  function buildPause(item, machine, date, hex4) {
+    if (!item || item.kind !== 'question' || !item.slug) return { error: 'That button does not fit this item.' };
+    const id = 'a' + date.toISOString().replace(/[-:T]/g, '').slice(0, 14) + '-' + hex4;
+    const record = {
+      id,
+      item: `${item.repo}/${item.slug}#pause`,
+      kind: 'pause',
+      repo: item.repo,
+      slug: item.slug,
+      qid: null,
+      pick: null,
+      words: null,
+      head: null,
+      label: 'Pause',
+      at: date.toISOString(),
+      machine: SENT_TO,
+      for: machine,
+    };
+    return { record };
+  }
+
   function stageIndexOf(stage) {
     const i = STAGES.indexOf(stage);
     return i < 0 ? 0 : i;
@@ -374,6 +395,8 @@
       if (!board) continue;
       for (const entry of board.inbox || []) {
         const run = (board.runs || []).find((r) => r.repo === entry.repo && r.slug === entry.slug);
+        const pauseItem = `${entry.repo}/${entry.slug}#pause`;
+        const pauseHere = !!entry.slug && (pending.some((p) => p.machine === m && p.item === pauseItem) || sentHere.some((p) => p.machine === m && p.item === pauseItem));
         questions.push({
           ...entry,
           key: `${entry.item}@${m}`,
@@ -381,6 +404,9 @@
           minutes: minutesSince(entry.since, nowMs),
           sent: sentFor(entry, m, pending, sentHere),
           reviewedHead: run && run.reviewedHead ? run.reviewedHead : null,
+          runPaused: !!run && run.isPaused === true,
+          takesPause: !!run && typeof run.pauseSent === 'boolean',
+          pause: pauseHere || (!!run && run.pauseSent === true) ? { label: 'Pause', waitsFor: `the ${m}` } : null,
         });
       }
     }
@@ -432,6 +458,16 @@
     const kept = [];
     for (const e of sentHere) {
       const board = boards && boards[e.machine];
+      if (e.item.endsWith('#pause')) {
+        const runKey = e.item.slice(0, -'#pause'.length);
+        const onBranch = pending.some((p) => p.machine === e.machine && p.item === e.item);
+        const run = board ? (board.runs || []).find((r) => `${r.repo}/${r.slug}` === runKey) : null;
+        if (board && (!run || run.isPaused === true)) continue;
+        if (onBranch || (run && run.pauseSent === true)) kept.push({ ...e, seenOnBranch: true });
+        else if (e.seenOnBranch && run) continue;
+        else kept.push({ ...e });
+        continue;
+      }
       const entry = board ? (board.inbox || []).find((x) => x.item === e.item) : null;
       if (board && !entry) continue;
       const onBranch = pending.some((p) => p.machine === e.machine && p.item === e.item) || !!(entry && entry.sent);
@@ -450,6 +486,7 @@
     resetText,
     minutesSince,
     buildAnswer,
+    buildPause,
     mergeBoards,
     seenSnapshot,
     settleSent,
