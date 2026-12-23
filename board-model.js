@@ -9,6 +9,7 @@
   const GATE_KINDS = ['gate1', 'gate2', 'mock'];
   const STAGES = ['planning', 'queued', 'building', 'in review', 'ready to merge', 'merged, cleaning'];
   const STAGE_TITLES = ['Planning', 'Queued', 'Building', 'Review', 'Ready', 'Merged'];
+  const STAGE_NAMES = ['Planning', 'Queued', 'Building', 'Review', 'Ready for your OK to merge', 'Merged'];
   const STALE_MS = 1200000;
   const SWITCH_SHOWN_MS = 600000;
   const FABLE_OLD_MS = 1800000;
@@ -200,8 +201,176 @@
     return 'moving';
   }
 
+  const agoWords = (m) => (m === 0 ? 'just now' : `${ageText(m)} ago`);
+  const capital = (s) => `${s.charAt(0).toUpperCase()}${s.slice(1)}`;
+
+  const STEP_WORDS = {
+    0: 'Getting set up',
+    1: 'Reading the request',
+    2: 'Asking you questions first',
+    3: 'Writing the plan',
+    4: 'Writing the plan',
+    5: 'Writing the plan',
+    6: 'Checking the plan',
+    8: 'Starting the builder',
+    9: 'Writing the code',
+    10: 'A reviewer is reading the code',
+    11: 'Opening the pull request',
+    12: 'GitHub is running the tests',
+    15: 'Cleaning up',
+  };
+  const ASK_WORDS = { gate1: 'Approve the plan?', gate2: 'Approve the merge?', mock: 'Quick look at a picture', question: 'Answer a question', own: 'Answer a question', waiting: 'Answer it' };
+  const ON_EXPLAIN = {
+    planning: 'The planner is reading the code and writing the plan. Nothing is built until you approve it.',
+    building: 'The builder is writing the code and its tests.',
+    'in review': 'A reviewer reads the code and the builder fixes what it finds. Then GitHub runs the tests.',
+    'ready to merge': 'Code review and the GitHub tests passed. It waits its turn to come to you.',
+  };
+  const ON_NEXT = {
+    planning: 'the plan comes to you to approve.',
+    queued: 'building starts on its own when a spot frees up.',
+    building: 'a reviewer reads the code.',
+    'in review': 'when review passes and the GitHub tests pass, it comes to you to approve the merge.',
+    'ready to merge': 'it comes to you to approve the merge.',
+  };
+  const YOU_EXPLAIN = {
+    queued: 'The planner finished. Nothing is built until you approve.',
+    'ready to merge': 'Everything passed. It waits for your OK to merge.',
+  };
+  const YOU_NEXT = {
+    queued: 'Approve and building starts. Change and the planner rewrites it. Stop and the run ends.',
+    'ready to merge': 'Approve and it merges into main.',
+  };
+  const JOBS = { builder: 'writes the code', reviewer: 'checks the code', foreman: 'runs the steps', architect: 'writes the plan', supervisor: 'runs the crew' };
+
+  function askOf(run, machine, questions) {
+    const mine = questions.filter((q) => q.machine === machine && q.repo === run.repo && q.slug === run.slug);
+    const open = mine.find((q) => !q.sent);
+    return {
+      askKey: open ? open.key : null,
+      askKind: open ? open.kind : null,
+      askMinutes: open ? open.minutes : null,
+      answered: !open && mine.some((q) => q.sent),
+    };
+  }
+
+  function nowWords(run, ask, machine) {
+    if (run.live === 'you') {
+      if (ask.askKey !== null) return ASK_WORDS[ask.askKind] || 'Waiting for your answer';
+      return ask.answered ? `Answer sent. Waiting for the ${machine} to pick it up.` : 'Waiting for your answer';
+    }
+    if (run.live === 'paused') return 'On hold until you say start';
+    if (run.live !== 'on') return '';
+    if (run.stage === 'queued') return run.waitsFor ? capital(String(run.waitsFor.label || '')) : 'Waiting for a free spot to start';
+    if (run.stage === 'ready to merge') return 'Waiting its turn to merge';
+    if (run.stage === 'planning' || run.stage === 'building' || run.stage === 'in review') return STEP_WORDS[run.step] || '';
+    return '';
+  }
+
+  function explainOf(run, last) {
+    if (run.live === 'on') {
+      if (run.stage === 'queued') {
+        if (run.waitsFor) return `Plan approved. It ${run.waitsFor.label}, which changes the same files: ${(run.waitsFor.files || []).join(', ')}.`;
+        return 'Plan approved. Waiting until fewer runs are building at once.';
+      }
+      return ON_EXPLAIN[run.stage] || '';
+    }
+    if (run.live === 'you') return YOU_EXPLAIN[run.stage] || 'The crew is waiting for your answer before it goes on.';
+    if (run.live === 'paused') return 'You asked it to wait. It will not go on by itself.';
+    if (run.live === 'off') return last ? `Last thing it did: ${last.text}.` : 'It stopped here.';
+    return '';
+  }
+
+  function nextOf(run, ask, machine) {
+    if (run.live === 'on') return ON_NEXT[run.stage] ? { label: 'Next:', text: ON_NEXT[run.stage] } : null;
+    if (run.live === 'you') {
+      if (ask.answered) return { label: 'Next:', text: `the run goes on once the ${machine} takes your answer.` };
+      return { label: 'Next:', text: YOU_NEXT[run.stage] || 'answer the card at the top, and the run goes on.' };
+    }
+    if (run.live === 'paused') return { label: 'Next:', text: 'it goes on when you tell its supervisor to start it.' };
+    if (run.live === 'off') {
+      const status = run.status || {};
+      if (!run.attach) return { label: 'What you can do:', text: `ask the supervisor on the ${machine} what happened.` };
+      if (status.kind === 'permission') return { label: 'What you can do:', text: `open it on the ${machine} with the attach command below and answer the prompt.` };
+      return { label: 'What you can do:', text: `open it on the ${machine} with the attach command below and see where it is stuck.` };
+    }
+    return null;
+  }
+
+  function offWords(run, n) {
+    const status = run.status || {};
+    const role = status.role || 'worker';
+    switch (status.kind) {
+      case 'stalled':
+        return `The ${status.role || 'run'} has done nothing for ${n} min. It will not move on by itself.`;
+      case 'permission':
+        return `The ${role} is waiting for someone to allow a command on the {machine}.`;
+      case 'gone':
+        return `The ${role} is gone.`;
+      case 'error':
+        return `The ${role} stopped on an error.`;
+      case 'blocked':
+        return `The ${role} is blocked.`;
+      case 'quiet': {
+        const m = healthMinutes(run, 'QUIET');
+        return `The ${role} has been quiet for ${m === null ? n : m} min.`;
+      }
+      default:
+        return 'It stopped.';
+    }
+  }
+
+  function healthOf(run, ask, machine, n, worker, nowMs) {
+    const bad = (text) => ({ tone: 'bad', text });
+    if (run.live === 'off') return bad(`Yes. ${offWords(run, n).replace('{machine}', machine)}`);
+    if (run.isFailing === true) return bad('Yes. Some GitHub checks failed; the crew is fixing them.');
+    if (run.isRework === true) return bad('Yes. Code review sent it back to be planned again.');
+    if (run.live === 'you') {
+      if (ask.answered) return { tone: 'you', text: `Answer sent. Waiting for the ${machine} to pick it up.` };
+      return { tone: 'you', text: 'Nothing wrong. It is only waiting for your answer.' };
+    }
+    if (run.live === 'paused') return { tone: 'hold', text: 'Nothing wrong. It is paused on purpose.' };
+    if (run.live === 'done') return { tone: 'good', text: 'Finished. The change is in; the crew is clearing away its work folder.' };
+    if ((run.status || {}).kind === 'stalled') return { tone: 'hold', text: `Maybe. Nothing has changed for ${n} min, and the worker list on the ${machine} was not read.` };
+    if (run.stage === 'queued' || run.stage === 'ready to merge') return { tone: 'good', text: 'Nothing wrong. Waiting in line is expected.' };
+    if (worker) return { tone: 'good', text: `Nothing wrong. The ${worker.role} did something ${agoWords(minutesSince(worker.at, nowMs))}.` };
+    return { tone: 'good', text: 'Nothing wrong.' };
+  }
+
+  function whoOf(run, nowMs) {
+    return (run.workers || [])
+      .filter((w) => w && w.text)
+      .map((w) => {
+        const m = w.at ? minutesSince(w.at, nowMs) : null;
+        return { role: capital(String(w.role || '')), job: JOBS[w.role] || '', text: w.text, age: m === null ? '' : agoWords(m) };
+      });
+  }
+
+  function linksOf(run) {
+    const links = [];
+    if (run.pr) links.push({ text: `Pull request #${prNumber(run.pr)} on GitHub`, href: run.pr });
+    const pages = run.pages || {};
+    if (pages.plan) links.push({ text: 'Plan page', href: pages.plan });
+    if (pages.mock) links.push({ text: 'Mock page', href: pages.mock });
+    if (pages.evidence) links.push({ text: 'Evidence page', href: pages.evidence });
+    return links;
+  }
+
+  function techOf(run, machine, idx) {
+    const rows = [{ term: 'run', text: run.number === null || run.number === undefined ? `${run.repo} · ${machine}` : `${run.repo} #${run.number} · ${machine}` }];
+    rows.push({ term: 'step', text: `${STAGE_TITLES[idx]} · step ${run.step}, ${run.stepLabel}` });
+    if (run.attach && run.live !== 'off') rows.push({ term: 'attach', text: run.attach, copy: true });
+    if (run.reviewedHead) {
+      rows.push({ term: 'review', text: run.reviewedHead.text });
+      for (const row of run.reviewedHead.rows || []) rows.push({ term: '', text: String(row).trim() });
+    }
+    for (const h of run.health || []) rows.push({ term: 'health', text: `${h.finding} · ${h.role}` });
+    return rows;
+  }
+
   function runView(run, board, machine, ctx) {
-    const { nowMs, sentItems, stale, boardAtMs } = ctx;
+    const { nowMs, sentItems, stale, boardAtMs, questions } = ctx;
+    const ask = askOf(run, machine, questions || []);
     const n = minutesSince(run.since, nowMs) ?? 0;
     const idx = stageIndexOf(run.stage);
     const pills = [];
@@ -229,8 +398,8 @@
     if (stale) pills.push({ text: `Last seen ${clockText(boardAtMs)}`, tone: 'bad' });
 
     const worker = latestWorker(run);
+    const last = worker || (run.workers || []).find((w) => w && w.text);
     if (run.live === 'off') {
-      const last = worker || (run.workers || []).find((w) => w && w.text);
       said = `Stopped ${n} min ago` + (last ? ` · last step: ${last.text}` : '');
     } else if (worker) {
       said = `${worker.role}: "${worker.text}"${workerAge(worker, nowMs)}`;
@@ -265,6 +434,19 @@
       strip,
       details: runDetails(run, nowMs),
       reviewedHead: run.reviewedHead || null,
+      isFailing: run.isFailing === true,
+      minutes: n,
+      now: nowWords(run, ask, machine),
+      ...ask,
+      explain: explainOf(run, last),
+      next: nextOf(run, ask, machine),
+      health: healthOf(run, ask, machine, n, worker, nowMs),
+      ci: run.progress && run.progress.ci ? `Test run on GitHub: ${run.progress.ci.done} of ${run.progress.ci.total} checks done · ${run.progress.ci.minutes} min so far · ${run.progress.ci.failed > 0 ? `${run.progress.ci.failed} failed` : 'none failed'}` : '',
+      who: whoOf(run, nowMs),
+      links: linksOf(run),
+      what: run.plainWhat || '',
+      tech: techOf(run, machine, idx),
+      attach: run.attach || '',
     };
   }
 
@@ -370,6 +552,7 @@
       oldestMinutes: null,
       runs: { stopped: [], repos: [], shown: 0, total: 0, repoCount: 0 },
       counts: { moving: 0, you: 0, queued: 0, stopped: 0, done: 0, all: 0 },
+      groups: groupsOf([], { moving: 0, you: 0, queued: 0, stopped: 0, done: 0, all: 0 }),
       allRuns: [],
       accounts: { cards: [], lines: [] },
       since: null,
@@ -399,6 +582,49 @@
     const counts = { moving: 0, you: 0, queued: 0, stopped: 0, done: 0, all: kept.length };
     for (const r of kept) counts[r.group] += 1;
     return counts;
+  }
+
+  const YOU_LABELS = { gate1: 'Plan approval', gate2: 'OK to merge', mock: 'Quick look', question: 'Question', own: 'Question', waiting: 'Waiting' };
+
+  function youLine(runs) {
+    if (runs.length === 0) return 'Nothing waits on you';
+    const ageOf = (r) => (r.askKey === null || r.askMinutes === null || r.askMinutes === undefined ? -1 : r.askMinutes);
+    const sorted = runs.map((r, i) => ({ r, i })).sort((a, b) => ageOf(b.r) - ageOf(a.r) || a.i - b.i);
+    return sorted
+      .slice(0, 3)
+      .map(({ r }) => {
+        if (r.answered) return 'Answer sent';
+        const label = YOU_LABELS[r.askKind] || 'Waiting';
+        return r.askKey !== null && r.askMinutes !== null && r.askMinutes !== undefined ? `${label} ${ageText(r.askMinutes)}` : label;
+      })
+      .join(' · ');
+  }
+
+  function groupsOf(kept, counts) {
+    const by = (g) => kept.filter((r) => r.group === g);
+    const moving = by('moving');
+    const queued = by('queued');
+    const stopped = by('stopped');
+    const done = by('done');
+    const problems = moving.filter((r) => r.isFailing || r.pills.some((p) => p.tone === 'bad')).length;
+    const held = queued.filter((r) => r.live === 'paused').length;
+    const over = counts.stopped + counts.done;
+    let movingSub = 'Nothing is being worked on right now';
+    if (moving.length > 0) movingSub = problems === 0 ? 'Being worked on now · nothing wrong' : 'Being worked on now · ';
+    return [
+      { key: 'moving', name: 'Moving', count: counts.moving, sub: movingSub, subBad: problems > 0 ? `${problems} with a problem` : '', runs: moving },
+      { key: 'you', name: 'Waiting on you', count: counts.you, sub: youLine(by('you')), subBad: '', runs: by('you') },
+      { key: 'queued', name: 'Queued', count: counts.queued, sub: queued.length === 0 ? 'Nothing queued' : `In line to start or merge${held > 0 ? ` · ${held} on hold` : ''}`, subBad: '', runs: queued },
+      {
+        key: 'over',
+        name: 'Stopped or done',
+        count: over,
+        sub: stopped.length > 0 ? ` · ${done.length} done` : `Nothing stopped · ${done.length} done`,
+        subBad: stopped.length > 0 ? `${stopped.length} stopped, ${stopped.length === 1 ? 'needs' : 'need'} a look` : '',
+        stopped,
+        done,
+      },
+    ];
   }
 
   function mergeBoards(input) {
@@ -437,7 +663,7 @@
       if (!board) continue;
       const sentItems = questions.filter((q) => q.machine === m && q.sent);
       const stale = staleOf(m);
-      for (const run of board.runs || []) allRuns.push(runView(run, board, m, { nowMs, sentItems, stale, boardAtMs: Date.parse(board.at) }));
+      for (const run of board.runs || []) allRuns.push(runView(run, board, m, { nowMs, sentItems, stale, boardAtMs: Date.parse(board.at), questions }));
     }
     const kept = machine === 'all' ? allRuns : allRuns.filter((r) => r.machine === machine);
     const keptQuestions = machine === 'all' ? questions : questions.filter((q) => q.machine === machine);
@@ -449,6 +675,7 @@
       byRepo.get(r.repo).push(r);
     }
     const repos = [...byRepo.keys()].sort().map((repo) => ({ repo, runs: byRepo.get(repo) }));
+    const counts = countsOf(kept);
     const unsent = keptQuestions.filter((q) => !q.sent);
     const state = allRuns.length === 0 && questions.length === 0 ? 'empty' : unsent.length === 0 ? 'clear' : 'waiting';
     return {
@@ -460,7 +687,8 @@
       count: unsent.length,
       oldestMinutes: unsent.length === 0 ? null : minutesSince(unsent[0].since, nowMs),
       runs: { stopped, repos, shown: kept.length, total: allRuns.length, repoCount: repos.length },
-      counts: countsOf(kept),
+      counts,
+      groups: groupsOf(kept, counts),
       allRuns,
       accounts: { cards: accountCards(boards, machine, nowMs), lines: accountLines(boards, machine, nowMs, switchShownMs) },
       since: sinceOf(allRuns, seen, nowMs),
@@ -500,7 +728,9 @@
   return {
     MACHINES,
     STAGE_TITLES,
+    STAGE_NAMES,
     ageText,
+    agoWords,
     clockText,
     resetText,
     minutesSince,

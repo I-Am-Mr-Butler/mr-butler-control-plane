@@ -32,7 +32,6 @@
 
   const span = (cls, text) => node('span', cls, text);
   const para = (cls, text) => node('p', cls, text);
-  const runs = (n) => `${n} ${Model.plural(n, 'run', 'runs')}`;
   const isGate = (q) => q.kind === 'gate1' || q.kind === 'gate2' || q.kind === 'mock';
 
   const movingLine = (n) => (n === 0 ? 'No run is moving right now' : n === 1 ? '1 run is moving right now' : `${n} runs are moving right now`);
@@ -134,7 +133,7 @@
     ]);
   }
 
-  function accountBand(accounts) {
+  function accountBand(accounts, ui) {
     const win = (label, w, extra) => {
       if (!w) return node('div', 'lim lim-none');
       const cls = `lim${w.level ? ` ${w.level}` : ''}`;
@@ -155,8 +154,19 @@
         win('Fable week', c.fable, c.fable ? c.fable.age : ''),
       ]);
     });
-    const lines = accounts.lines.map((l) => para(`switched${l.tone === 'bad' ? ' bad' : ''}`, l.text));
-    return node('section', 'acctband num', '', cards.concat(lines), { attrs: { 'aria-label': 'Account limits' } });
+    const inUse = accounts.cards.find((c) => c.inUseOn.length > 0 && c.fiveHour) || accounts.cards.find((c) => c.inUseOn.length > 0);
+    let line = 'Account limits';
+    if (inUse) line = `Account limits · ${inUse.name} in use on ${inUse.inUseOn.join(' and ')}${inUse.fiveHour ? ` · ${inUse.fiveHour.percent}% of 5 hours` : ''}`;
+    const out = [];
+    if (accounts.lines.length > 0) out.push(node('div', 'acct-lines', '', accounts.lines.map((l) => para(`switched${l.tone === 'bad' ? ' bad' : ''}`, l.text))));
+    out.push(
+      node('details', 'limits', '', [node('summary', '', line), node('div', 'acct-list num', '', cards)], {
+        attrs: { 'aria-label': 'Account limits' },
+        open: !!(ui.openDetails && ui.openDetails.limits),
+        on: { toggle: ['details', 'limits'] },
+      }),
+    );
+    return out;
   }
 
   function header(model, ui) {
@@ -175,6 +185,7 @@
         span('', `${c.all} in all`),
       ]),
     );
+    if (c.stopped > 0) textKids.push(button('alarm', c.stopped === 1 ? '1 run has stopped and needs a look' : `${c.stopped} runs have stopped and need a look`, 'openGroup', 'over'));
     if (model.since) textKids.push(para('', model.since.text));
     const ask = [node('div', 'count', String(n), [], { attrs: { 'aria-hidden': 'true' } }), node('div', '', '', textKids)];
     const seg = [['all', 'Both computers'], ['PC', 'PC'], ['Mac', 'Mac']].map(([value, label]) =>
@@ -284,7 +295,7 @@
           }),
         );
       }
-      return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key } });
+      return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key, id: 'now-card' } });
     }
     if (q.kind === 'waiting') {
       typedNodes(model, ui, q, 'Type your answer').forEach((x) => kids.push(x));
@@ -309,10 +320,10 @@
         else kids.push(node('div', 'row', '', [button('', 'Pause', 'pause', q.key)]));
       }
       if (ui.errors && ui.errors[q.key]) kids.push(node('p', 'err', ui.errors[q.key], [], { attrs: { role: 'alert' } }));
-      return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key } });
+      return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key, id: 'now-card' } });
     }
     if (ui.errors && ui.errors[q.key]) kids.push(node('p', 'err', ui.errors[q.key], [], { attrs: { role: 'alert' } }));
-    return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key } });
+    return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key, id: 'now-card' } });
   }
 
   function summaryOf(q) {
@@ -372,72 +383,132 @@
     return span(`pill${cls ? ` ${cls}` : ''}`, p.text);
   }
 
-  function detailRow(d, ui, runKey, i) {
-    const copyId = `${runKey}#${i}`;
-    let dd;
-    if (d.copy) {
-      dd = node('dd', 'row', '', [span('mono', d.text), button('btn-quiet', ui.copied === copyId ? 'Copied' : 'Copy', 'copyText', { id: copyId, text: d.text })]);
-    } else if (d.href) {
-      dd = node('dd', '', '', [node('a', '', d.text, [], { attrs: { href: d.href } })]);
-    } else dd = node('dd', '', d.text);
-    return [node('dt', '', d.term), dd];
+  function copyRow(text, id, ui) {
+    return [span('mono', text), button('btn-quiet', ui.copied === id ? 'Copied' : 'Copy', 'copyText', { id, text })];
   }
 
-  function runNode(r, ui) {
-    const detailKids = [];
-    r.details.forEach((d, i) => detailRow(d, ui, r.key, i).forEach((x) => detailKids.push(x)));
-    const stage = `Stage ${r.stageIndex + 1} of 6, ${r.stageTitle}${r.live === 'off' ? ', stopped' : ''}`;
-    const kids = [
-      node('div', '', '', [node('h4', '', r.title), para('mono sub', r.meta)]),
-      node('div', '', '', [
-        node('ol', 'strip', '', r.strip.map((m) => node('li', m)), { attrs: { role: 'img', 'aria-label': stage } }),
-        node('p', 'where', '', r.pills.map(pillNode).concat([span('', ` ${r.where}`)])),
-      ]),
-    ];
-    if (r.said) kids.push(para('said', r.said));
-    kids.push(
-      node('details', 'more', '', [node('summary', '', 'Workers and links'), node('dl', '', '', detailKids)], {
-        open: !!(ui.openDetails && ui.openDetails[r.key]),
-        on: { toggle: ['details', r.key] },
-      }),
+  function stagesBlock(r) {
+    const off = r.live === 'off';
+    const items = Model.STAGE_NAMES.map((name, i) => {
+      if (i !== r.stageIndex) return node('li', r.strip[i], name);
+      let head = `${name} · for ${Model.ageText(r.minutes)}`;
+      if (off) head = `${name} · stopped ${Model.agoWords(r.minutes)}`;
+      else if (r.minutes === 0) head = `${name} · just started`;
+      const kids = [node('b', '', head)];
+      if (r.explain) kids.push(span('here', r.explain));
+      return node('li', r.strip[i], '', kids);
+    });
+    return node('div', 'blk', '', [node('h4', '', off ? 'Where it stopped' : 'Where it is now'), node('ol', 'steps', '', items)]);
+  }
+
+  function whoBlock(r) {
+    const items = r.who.map((w) =>
+      node('li', '', '', [node('span', 'role', w.role, [node('small', '', w.job)]), node('span', 'doing', `"${w.text}"`, [node('em', '', w.age)])]),
     );
-    return node('article', 'run', '', kids, { attrs: { 'data-live': r.live } });
+    return node('div', 'blk', '', [node('h4', '', r.live === 'off' ? 'Who was working on it' : 'Who is working on it'), node('ul', 'who', '', items)]);
   }
 
-  function stageKey() {
-    return node('div', 'run-key', '', [node('ol', 'key', '', Model.STAGE_TITLES.map((t) => node('li', '', t)), { attrs: { 'aria-label': 'The six stages, left to right' } })]);
+  function linksBlock(r, ui) {
+    const kids = [];
+    if (r.askKey !== null) kids.push(button('linkbtn in', 'Answer it (the card at the top)', 'answer', r.askKey));
+    for (const l of r.links) kids.push(node('a', 'linkbtn', l.text, [], { attrs: { href: l.href } }));
+    const attach = r.live === 'off' && r.attach;
+    if (kids.length === 0 && !attach) return null;
+    const out = [node('h4', '', 'Links')];
+    if (kids.length > 0) out.push(node('div', 'links', '', kids));
+    if (attach) out.push(node('div', 'copyrow', '', [node('code', '', r.attach), button('', ui.copied === `${r.key}#attach` ? 'Copied' : 'Copy', 'copyText', { id: `${r.key}#attach`, text: r.attach })]));
+    return node('div', 'blk', '', out);
   }
 
-  function repoSection(title, rc, list, ui, cls, label) {
-    const attrs = label ? { 'aria-label': label } : {};
-    return node('section', cls, '', [node('h3', '', `${title} `, [span('rc', rc)]), stageKey()].concat(list.map((r) => runNode(r, ui))), { attrs });
-  }
-
-  function runsMain(model, ui) {
-    const r = model.runs;
-    const heading = model.machine === 'all' ? `${runs(r.shown)} across ${r.repoCount} ${Model.plural(r.repoCount, 'repo', 'repos')}` : `${r.shown} of ${r.total} runs, on the ${model.machine}`;
-    const legend = [['done', 'done'], ['here', 'here now'], ['you', 'waiting on you'], ['stall', 'stopped']].map(([cls, label]) => node('span', '', '', [node('i', `sw ${cls}`), span('', label)]));
-    const groups = [];
-    if (r.stopped.length > 0) groups.push(repoSection('Stopped', `${runs(r.stopped.length)} · not moving`, r.stopped, ui, 'repo stopped', 'Stopped runs'));
-    for (const g of r.repos) {
-      const need = g.runs.filter((x) => x.pills.some((p) => p.tone === 'you')).length;
-      const rc = `${runs(g.runs.length)}${need > 0 ? ` · ${need} ${Model.plural(need, 'needs', 'need')} you` : ''}`;
-      groups.push(repoSection(g.repo, rc, g.runs, ui, 'repo'));
+  function techFold(r, ui) {
+    const rows = [];
+    for (const d of r.tech) {
+      rows.push(node('dt', '', d.term));
+      rows.push(d.copy ? node('dd', 'row', '', copyRow(d.text, `${r.key}#attach`, ui)) : node('dd', '', d.text));
     }
+    return node('details', 'fold tech', '', [node('summary', '', 'Technical details'), node('dl', '', '', rows)], {
+      open: !!(ui.openDetails && ui.openDetails[`t:${r.key}`]),
+      on: { toggle: ['details', `t:${r.key}`] },
+    });
+  }
+
+  function runDetail(r, ui) {
+    const kids = [];
+    if (r.what) kids.push(node('div', 'blk', '', [node('h4', '', "What it's for"), para('', r.what)]));
+    if (r.live !== 'done') {
+      kids.push(stagesBlock(r));
+      if (r.next) kids.push(node('p', 'next', '', [node('b', '', r.next.label), span('', ` ${r.next.text}`)]));
+    }
+    kids.push(node('div', 'blk', '', [node('h4', '', 'Anything wrong?'), para(`health ${r.health.tone}`, r.health.text)]));
+    if (r.ci) kids.push(para('ci', r.ci));
+    if (r.who.length > 0) kids.push(whoBlock(r));
+    const links = linksBlock(r, ui);
+    if (links) kids.push(links);
+    kids.push(techFold(r, ui));
+    return node('div', 'detail', '', kids);
+  }
+
+  function runRow(r, ui) {
+    const stage = `Stage ${r.stageIndex + 1} of 6, ${r.stageTitle}${r.live === 'off' ? ', stopped' : ''}`;
+    const summary = node('summary', '', '', [
+      span('dot'),
+      span('rt', r.title),
+      span('age', Model.ageText(r.minutes)),
+      node('span', 'rnow', '', r.pills.map(pillNode).concat([span('', r.now)])),
+      node('span', 'strip', '', r.strip.map((c) => node('i', c)), { attrs: { role: 'img', 'aria-label': stage } }),
+      span('tap'),
+    ]);
+    return node('details', 'run', '', [summary, runDetail(r, ui)], {
+      attrs: { 'data-live': r.live, 'data-group': r.group },
+      open: !!(ui.openDetails && ui.openDetails[r.key]),
+      on: { toggle: ['details', r.key] },
+    });
+  }
+
+  function gsubNodes(g) {
+    const rest = span('', g.sub);
+    if (g.subBad === '') return [rest];
+    const bad = span('bad', g.subBad);
+    return g.sub.startsWith(' ') ? [bad, rest] : [rest, bad];
+  }
+
+  function groupNode(g, ui) {
+    const set = ui.openDetails && ui.openDetails[`grp:${g.key}`];
+    const body = [];
+    if (g.key === 'over') {
+      if (g.stopped.length > 0) {
+        body.push(para('subhead bad', 'Stopped · not moving'));
+        g.stopped.forEach((r) => body.push(runRow(r, ui)));
+      }
+      if (g.done.length > 0) {
+        body.push(para('subhead', 'Done · merged, cleaning up'));
+        g.done.forEach((r) => body.push(runRow(r, ui)));
+      }
+      if (g.stopped.length === 0 && g.done.length === 0) body.push(para('empty', 'No runs here right now.'));
+    } else if (g.runs.length === 0) body.push(para('empty', 'No runs here right now.'));
+    else g.runs.forEach((r) => body.push(runRow(r, ui)));
+    return node('details', `grp ${g.key}`, '', [node('summary', '', '', [span('gname', g.name), span('gnum', String(g.count)), node('span', 'gsub', '', gsubNodes(g))])].concat(body), {
+      attrs: { id: `g-${g.key}` },
+      open: typeof set === 'boolean' ? set : g.key === 'moving',
+      on: { toggle: ['details', `grp:${g.key}`] },
+    });
+  }
+
+  function groupsMain(model, ui) {
+    const heading = model.machine === 'all' ? `All ${model.counts.all} runs` : `${model.runs.shown} of ${model.runs.total} runs, on the ${model.machine}`;
     return node('main', 'runs', '', [
-      node('div', 'runs-head', '', [node('h2', '', heading, [], { attrs: { id: 'shown' } }), node('p', 'key-note', '', legend)]),
-      node('div', 'repos', '', groups),
-    ], { attrs: { 'aria-label': 'Runs' } });
+      node('div', 'runs-head', '', [node('h2', '', heading, [], { attrs: { id: 'shown' } }), span('small sub', 'tap a group, then a run')]),
+    ].concat(model.groups.map((g) => groupNode(g, ui))), { attrs: { 'aria-label': 'Runs' } });
   }
 
   function boardScreen(model, ui) {
     const kids = [];
-    if (model.accounts.cards.length > 0) kids.push(accountBand(model.accounts));
     kids.push(header(model, ui));
+    if (model.accounts.cards.length > 0) accountBand(model.accounts, ui).forEach((x) => kids.push(x));
     for (const c of model.computers) {
       if (c.lines.length > 0) kids.push(node('div', 'banner', '', c.lines.map((l) => para('', l)), { attrs: { role: 'alert' } }));
     }
-    kids.push(node('div', 'split', '', [desk(model, ui), runsMain(model, ui)]));
+    kids.push(node('div', 'split', '', [desk(model, ui), groupsMain(model, ui)]));
     return node('div', '', '', kids);
   }
 
@@ -808,7 +879,22 @@
       return q ? inputIdOf(state.model, q) : null;
     }
 
+    function scrollToTarget(id) {
+      const el = document.getElementById(id);
+      if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'start' });
+    }
+
     const actions = {
+      openGroup(key) {
+        ui.openDetails[`grp:${key}`] = true;
+        draw(true);
+        scrollToTarget(`g-${key}`);
+      },
+      answer(key) {
+        ui.openKey = key;
+        draw(true);
+        scrollToTarget('now-card');
+      },
       submitKey(_, event) {
         if (event && event.preventDefault) event.preventDefault();
         const input = document.getElementById('keyIn');
