@@ -219,3 +219,12 @@ input[type=text], input[type=password] { font: inherit; min-height: 44px; paddin
   .stopped { animation: edge 1.6s ease-in-out infinite; }
   @keyframes edge { 50% { outline-color: transparent; } }
 }
+.moving-now { font-weight: 700; color: var(--ds-text-primary); }
+.tally { display: flex; flex-wrap: wrap; gap: var(--ds-space-1) var(--ds-space-3); font-size: var(--fs-small); }
+.now .lead { font-size: var(--fs-body); color: var(--ds-text-primary); }
+.now .task { font-size: var(--fs-small); color: var(--ds-text-secondary); }
+.choices { display: grid; gap: var(--ds-space-2); }
+.choices button { display: grid; gap: 2px; width: 100%; text-align: left; padding: var(--ds-space-3) var(--ds-space-4); }
+.choices .tip { font-weight: 400; font-size: var(--fs-small); }
+.fold summary { cursor: pointer; font-size: var(--fs-small); color: var(--ds-steel); font-weight: 600; min-height: 44px; display: inline-flex; align-items: center; }
+.raw { font-family: var(--ds-font-mono); font-size: var(--fs-small); color: var(--ds-text-secondary); }

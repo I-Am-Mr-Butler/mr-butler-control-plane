@@ -191,6 +191,15 @@
     return details;
   }
 
+  function groupOf(run) {
+    if (run.live === 'you') return 'you';
+    if (run.live === 'off') return 'stopped';
+    if (run.live === 'done') return 'done';
+    if (run.live === 'paused') return 'queued';
+    if (run.stage === 'queued' || run.stage === 'ready to merge') return 'queued';
+    return 'moving';
+  }
+
   function runView(run, board, machine, ctx) {
     const { nowMs, sentItems, stale, boardAtMs } = ctx;
     const n = minutesSince(run.since, nowMs) ?? 0;
@@ -240,7 +249,8 @@
       repo: run.repo,
       slug: run.slug,
       number: run.number === undefined ? null : run.number,
-      title: run.title,
+      title: run.plainTitle || run.title,
+      group: groupOf(run),
       machine,
       live: run.live,
       stage: run.stage,
@@ -359,6 +369,7 @@
       count: 0,
       oldestMinutes: null,
       runs: { stopped: [], repos: [], shown: 0, total: 0, repoCount: 0 },
+      counts: { moving: 0, you: 0, queued: 0, stopped: 0, done: 0, all: 0 },
       allRuns: [],
       accounts: { cards: [], lines: [] },
       since: null,
@@ -384,6 +395,12 @@
     return { minutes, merged, moved, stopped, text };
   }
 
+  function countsOf(kept) {
+    const counts = { moving: 0, you: 0, queued: 0, stopped: 0, done: 0, all: kept.length };
+    for (const r of kept) counts[r.group] += 1;
+    return counts;
+  }
+
   function mergeBoards(input) {
     const { boards, pending = [], sentHere = [], machine = 'all', nowMs, seen = null, staleMs = STALE_MS, switchShownMs = SWITCH_SHOWN_MS } = input;
     if (boards === null || boards === undefined) return emptyModel(nowMs);
@@ -404,6 +421,7 @@
           minutes: minutesSince(entry.since, nowMs),
           sent: sentFor(entry, m, pending, sentHere),
           reviewedHead: run && run.reviewedHead ? run.reviewedHead : null,
+          runPlain: run && (run.plainTitle || run.plainWhat) ? { title: run.plainTitle || '', what: run.plainWhat || '' } : null,
           runPaused: !!run && run.isPaused === true,
           takesPause: !!run && typeof run.pauseSent === 'boolean',
           pause: pauseHere || (!!run && run.pauseSent === true) ? { label: 'Pause', waitsFor: `the ${m}` } : null,
@@ -442,6 +460,7 @@
       count: unsent.length,
       oldestMinutes: unsent.length === 0 ? null : minutesSince(unsent[0].since, nowMs),
       runs: { stopped, repos, shown: kept.length, total: allRuns.length, repoCount: repos.length },
+      counts: countsOf(kept),
       allRuns,
       accounts: { cards: accountCards(boards, machine, nowMs), lines: accountLines(boards, machine, nowMs, switchShownMs) },
       since: sinceOf(allRuns, seen, nowMs),
@@ -487,6 +506,7 @@
     minutesSince,
     buildAnswer,
     buildPause,
+    groupOf,
     mergeBoards,
     seenSnapshot,
     settleSent,

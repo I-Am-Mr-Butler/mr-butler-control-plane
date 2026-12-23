@@ -19,6 +19,12 @@
   const SUMMARY_WORDS = { gate1: 'Gate 1 · plan', gate2: 'Gate 2 · merge', mock: 'Quick look' };
   const KIND_WORDS = { gate1: 'Gate 1', gate2: 'Gate 2', mock: 'quick look', question: 'question', own: 'question', waiting: 'waiting' };
   const NUMBER_WORDS = { 2: 'two' };
+  const CHOICE_TIPS = {
+    gate1: { approve: 'Building starts as soon as a spot is free.', change: 'You type what to change. The planner rewrites the plan and asks you again.', stop: '{who} ends. The plan is kept; nothing is built.' },
+    gate2: { approve: 'The pull request merges into main.', change: 'You type what to change. The crew fixes it before the merge and asks you again.', stop: '{who} ends. The pull request stays open.' },
+    mock: { approve: 'The planner writes the plan for this look.', change: 'You type what to change. The picture is redrawn and you are asked again.', stop: '{who} ends. Nothing is built.' },
+  };
+  const MOCK_LEAD ='A rough picture of how the screen will look after this run. Nothing is built until you say yes.';
 
   function node(tag, cls, text, kids, extra) {
     return Object.assign({ tag, cls: cls || '', attrs: {}, text: text || '', kids: kids || [], on: {} }, extra || {});
@@ -29,15 +35,40 @@
   const runs = (n) => `${n} ${Model.plural(n, 'run', 'runs')}`;
   const isGate = (q) => q.kind === 'gate1' || q.kind === 'gate2' || q.kind === 'mock';
 
-  const groupName = (g, gi) => g.name || `Q${gi + 1}`;
+  const movingLine = (n) => (n === 0 ? 'No run is moving right now' : n === 1 ? '1 run is moving right now' : `${n} runs are moving right now`);
+
+  const groupName =(g, gi) => g.name || `Q${gi + 1}`;
+
+  const plainTitleOf = (q) => (q.runPlain && q.runPlain.title ? q.runPlain.title : '');
 
   function questionTitle(q) {
-    if (q.kind === 'gate1') return q.context ? `Approve the plan for "${q.context}"?` : q.title;
-    if (q.kind === 'gate2') return q.context ? `${q.title.replace(/\?\s*$/, '')}, "${q.context}"?` : q.title;
+    const plain = plainTitleOf(q);
+    const hasRun = q.run !== null && q.run !== undefined;
+    if (q.kind === 'gate1') {
+      if (plain) return `OK to build this plan: ${plain}?`;
+      return hasRun ? `OK to build the plan for run #${q.run}?` : 'OK to build this plan?';
+    }
+    if (q.kind === 'gate2') return plain ? `OK to merge: ${plain}?` : q.title;
+    if (q.kind === 'mock') {
+      if (plain) return `Quick look: ${plain}`;
+      return hasRun ? `Quick look: check the picture for run #${q.run}` : 'Quick look: check the picture';
+    }
     return q.title;
   }
 
+  function leadOf(q) {
+    if (q.kind === 'mock') return MOCK_LEAD;
+    return q.runPlain && q.runPlain.what ? q.runPlain.what : '';
+  }
+
+  function choiceTips(q) {
+    const who = q.run === null || q.run === undefined ? 'The run' : `Run #${q.run}`;
+    const tips = CHOICE_TIPS[q.kind];
+    return { approve: tips.approve, change: tips.change, stop: tips.stop.replace('{who}', who) };
+  }
+
   function shortTitle(q) {
+    if (isGate(q) && plainTitleOf(q)) return plainTitleOf(q);
     return isGate(q) && q.context ? q.context : q.title;
   }
 
@@ -131,11 +162,21 @@
   function header(model, ui) {
     const n = model.count;
     const h1 = n === 0 ? 'Nothing needs you' : n === 1 ? '1 thing needs you' : `${n} things need you`;
-    const oldest =
-      n === 0
-        ? para('', 'Every run is moving without you.')
-        : node('p', '', '', [span('', 'The oldest has waited '), node('b', '', Model.ageText(model.oldestMinutes === null ? 0 : model.oldestMinutes)), span('', '.')], { attrs: { id: 'oldest' } });
-    const ask = [node('div', 'count', String(n), [], { attrs: { 'aria-hidden': 'true' } }), node('div', '', '', [node('h1', '', h1), oldest].concat(model.since ? [para('', model.since.text)] : []))];
+    const c = model.counts;
+    const textKids = [node('h1', '', h1)];
+    if (n > 0) textKids.push(node('p', '', '', [span('', 'The oldest has waited '), node('b', '', Model.ageText(model.oldestMinutes === null ? 0 : model.oldestMinutes)), span('', '.')], { attrs: { id: 'oldest' } }));
+    textKids.push(node('p', 'moving-now', movingLine(c.moving)));
+    textKids.push(
+      node('p', 'tally', '', [
+        span('', `${c.you} ${c.you === 1 ? 'waits' : 'wait'} on you`),
+        span('', `${c.queued} queued`),
+        span('', `${c.stopped} stopped`),
+        span('', `${c.done} done`),
+        span('', `${c.all} in all`),
+      ]),
+    );
+    if (model.since) textKids.push(para('', model.since.text));
+    const ask = [node('div', 'count', String(n), [], { attrs: { 'aria-hidden': 'true' } }), node('div', '', '', textKids)];
     const seg = [['all', 'Both computers'], ['PC', 'PC'], ['Mac', 'Mac']].map(([value, label]) =>
       button('', label, 'machine', value, { 'aria-pressed': String(ui.machine === value) }),
     );
@@ -194,6 +235,9 @@
       node('h2', '', questionTitle(q)),
       node('div', 'meta', '', [span('pill p-you pos', `${position} of ${total} waiting`), span('mono sub', metaLine(q))]),
     ];
+    const lead = isGate(q) ? leadOf(q) : '';
+    if (lead) kids.push(node('p', 'lead', lead));
+    if (isGate(q) && q.context && !plainTitleOf(q)) kids.push(node('p', 'task', q.context));
     if (q.context && !isGate(q) && (q.plain || []).length === 0) kids.push(para('', q.context));
     for (const line of q.plain || []) kids.push(para('', line));
     if ((q.body || []).length > 0) {
@@ -210,11 +254,13 @@
     const groups = q.groups || [];
     const picks = (ui.picks && ui.picks[q.key]) || {};
     if (isGate(q)) {
+      const tips = choiceTips(q);
+      const withTip = (b, tip) => Object.assign(b, { kids: [span('tip', tip)] });
       kids.push(
-        node('div', 'row', '', [
-          button('btn-go', q.kind === 'gate2' ? 'Approve merge' : 'Approve', 'press', { key: q.key, press: { pick: 'approve' } }),
-          button('', 'Change', 'openChange', q.key),
-          button('btn-stop', 'Stop', 'openStop', q.key),
+        node('div', 'choices', '', [
+          withTip(button('btn-go', q.kind === 'gate2' ? 'Approve merge' : 'Approve', 'press', { key: q.key, press: { pick: 'approve' } }), tips.approve),
+          withTip(button('', 'Change', 'openChange', q.key), tips.change),
+          withTip(button('btn-stop', 'Stop', 'openStop', q.key), tips.stop),
         ]),
       );
       if (ui.typedOpen && ui.typedOpen[q.key]) typedNodes(model, ui, q, 'Say what to change').forEach((x) => kids.push(x));
@@ -229,6 +275,15 @@
         );
       }
       if (q.page && q.page.href) kids.push(node('a', '', GATE_PAGES[q.kind], [], { attrs: { href: q.page.href } }));
+      if (q.context && plainTitleOf(q)) {
+        const wordsKey = `w:${q.key}`;
+        kids.push(
+          node('details', 'fold', '', [node('summary', '', 'Show the exact wording from the run'), para('raw', q.context)], {
+            open: !!(ui.openDetails && ui.openDetails[wordsKey]),
+            on: { toggle: ['details', wordsKey] },
+          }),
+        );
+      }
       return node('article', 'now q', '', kids, { attrs: { 'data-q': q.key } });
     }
     if (q.kind === 'waiting') {
@@ -295,9 +350,8 @@
     const current = unsent.find((q) => q.key === ui.openKey) || unsent[0];
     if (current) kids.push(questionCard(model, ui, current, unsent.indexOf(current) + 1, unsent.length));
     else {
-      const moving = model.runs.shown - model.runs.stopped.length;
-      const k = model.runs.stopped.length;
-      const text = `${runs(moving)} ${Model.plural(moving, 'is', 'are')} moving without you${k > 0 ? `, ${k} ${Model.plural(k, 'has', 'have')} stopped` : ''}. This page will show a count the moment one stops to ask.`;
+      const k = model.counts.stopped;
+      const text = `${movingLine(model.counts.moving)}${k > 0 ? `, ${k} ${Model.plural(k, 'has', 'have')} stopped` : ''}. This page will show a count the moment one stops to ask.`;
       kids.push(node('section', 'clear', '', [node('h2', '', 'Your inbox is clear'), para('', text)], { attrs: { id: 'clear' } }));
     }
     const rest = unsent.filter((q) => q !== current);
