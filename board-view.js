@@ -15,6 +15,7 @@
   const COPIED_MS = 1600;
   const GATE_WORDS = { gate1: 'Gate 1', gate2: 'Gate 2', mock: 'Quick look' };
   const GATE_PAGES = { gate1: 'Open plan page', gate2: 'Open evidence page', mock: 'Open mock page' };
+  const GITHUB_PAGES = { gate1: 'Read the plan', gate2: 'Open the pull request' };
   const STOP_TAILS = { gate1: 'The plan is kept.', gate2: 'The pull request stays open.', mock: 'Nothing is built.' };
   const SUMMARY_WORDS = { gate1: 'Gate 1 · plan', gate2: 'Gate 2 · merge', mock: 'Quick look' };
   const KIND_WORDS = { gate1: 'Gate 1', gate2: 'Gate 2', mock: 'quick look', question: 'question', own: 'question', waiting: 'waiting' };
@@ -254,7 +255,7 @@
     if ((q.body || []).length > 0) {
       const openKey = `q:${q.key}`;
       kids.push(
-        node('details', '', '', [node('summary', '', 'Read the full question')].concat(q.body.map((l) => para('', l))), {
+        node('details', '', '', [node('summary', '', isGate(q) ? 'Read the notes on this plan' : 'Read the full question')].concat(q.body.map((l) => para('', l))), {
           open: !!(ui.openDetails && ui.openDetails[openKey]),
           on: { toggle: ['details', openKey] },
         }),
@@ -285,7 +286,7 @@
           ]),
         );
       }
-      if (q.page && q.page.href) kids.push(node('a', '', GATE_PAGES[q.kind], [], { attrs: { href: q.page.href } }));
+      if (q.page && q.page.href) kids.push(node('a', '', (q.page.href.startsWith('https://github.com/') && GITHUB_PAGES[q.kind]) || GATE_PAGES[q.kind], [], { attrs: { href: q.page.href } }));
       if (q.context && plainTitleOf(q)) {
         const wordsKey = `w:${q.key}`;
         kids.push(

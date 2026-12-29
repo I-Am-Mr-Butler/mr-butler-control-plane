@@ -176,15 +176,17 @@
     return pills;
   }
 
+  const isGithubLink = (href) => String(href).startsWith('https://github.com/');
+
   function runDetails(run, nowMs) {
     const details = [];
     for (const w of run.workers || []) details.push({ term: w.role, text: `${w.text || ''}${w.at ? workerAge(w, nowMs) : ''}` });
     if (run.attach) details.push({ term: 'attach', text: run.attach, copy: true });
     if (run.pr) details.push({ term: 'pull request', text: `#${prNumber(run.pr)} on GitHub`, href: run.pr });
     const pages = run.pages || {};
-    if (pages.plan) details.push({ term: 'plan page', text: 'Plan page', href: pages.plan });
+    if (pages.plan) details.push(isGithubLink(pages.plan) ? { term: 'plan', text: 'Plan', href: pages.plan } : { term: 'plan page', text: 'Plan page', href: pages.plan });
     if (pages.mock) details.push({ term: 'mock page', text: 'Mock page', href: pages.mock });
-    if (pages.evidence) details.push({ term: 'evidence page', text: 'Evidence page', href: pages.evidence });
+    if (pages.evidence && pages.evidence !== run.pr) details.push({ term: 'evidence page', text: 'Evidence page', href: pages.evidence });
     if (run.reviewedHead) {
       details.push({ term: 'review', text: run.reviewedHead.text });
       for (const row of run.reviewedHead.rows || []) details.push({ term: '', text: String(row).trim() });
@@ -350,9 +352,9 @@
     const links = [];
     if (run.pr) links.push({ text: `Pull request #${prNumber(run.pr)} on GitHub`, href: run.pr });
     const pages = run.pages || {};
-    if (pages.plan) links.push({ text: 'Plan page', href: pages.plan });
+    if (pages.plan) links.push({ text: isGithubLink(pages.plan) ? 'Plan' : 'Plan page', href: pages.plan });
     if (pages.mock) links.push({ text: 'Mock page', href: pages.mock });
-    if (pages.evidence) links.push({ text: 'Evidence page', href: pages.evidence });
+    if (pages.evidence && pages.evidence !== run.pr) links.push({ text: 'Evidence page', href: pages.evidence });
     return links;
   }
 
