@@ -16,5 +16,6 @@
     switchShownMs: 600000,
     keyName: 'crew-board-key',
     seenName: 'crew-board-seen',
+    hiddenName: 'crew-board-hidden-repos',
   });
 });

@@ -427,6 +427,7 @@
       stage: run.stage,
       stageIndex: idx,
       stageTitle: STAGE_TITLES[idx],
+      stageLine: `Stage ${idx + 1} of 6: ${STAGES[idx]}`,
       step: run.step,
       pills,
       where,
@@ -555,6 +556,8 @@
       runs: { stopped: [], repos: [], shown: 0, total: 0, repoCount: 0 },
       counts: { moving: 0, you: 0, queued: 0, stopped: 0, done: 0, all: 0 },
       groups: groupsOf([], { moving: 0, you: 0, queued: 0, stopped: 0, done: 0, all: 0 }),
+      repoChips: [],
+      hiddenLine: '',
       allRuns: [],
       accounts: { cards: [], lines: [] },
       since: null,
@@ -629,8 +632,36 @@
     ];
   }
 
+  function repoChipsOf(runs, hidden) {
+    const names = [...new Set(runs.map((r) => r.repo))].sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
+    return names.map((repo) => ({ repo, count: runs.filter((r) => r.repo === repo).length, hidden: hidden.includes(repo) }));
+  }
+
+  function pausedWords(paused, count) {
+    if (paused === 0) return '';
+    if (count === 1) return ', paused';
+    if (paused < count) return `, ${paused} paused`;
+    return count === 2 ? ', both paused' : ', all paused';
+  }
+
+  function hiddenLineOf(chips, runs) {
+    const off = chips.filter((c) => c.hidden);
+    if (off.length === 0) return '';
+    const parts = off.map((c) => {
+      const own = runs.filter((r) => r.repo === c.repo);
+      const waiting = own.filter((r) => r.group === 'you').length;
+      const stopped = own.filter((r) => r.group === 'stopped').length;
+      const paused = own.filter((r) => r.live === 'paused').length;
+      const states = `${waiting > 0 ? `, ${waiting} waiting on you` : ''}${stopped > 0 ? `, ${stopped} stopped` : ''}${pausedWords(paused, c.count)}`;
+      return `${c.repo} (${c.count} ${plural(c.count, 'run', 'runs')}${states})`;
+    });
+    let last = 'Tap one to show its runs again.';
+    if (off.length === 1) last = off[0].count === 1 ? 'Tap it to show it again.' : 'Tap it to show them again.';
+    return `Hidden: ${parts.join(', ')}. ${last}`;
+  }
+
   function mergeBoards(input) {
-    const { boards, pending = [], sentHere = [], machine = 'all', nowMs, seen = null, staleMs = STALE_MS, switchShownMs = SWITCH_SHOWN_MS } = input;
+    const { boards, pending = [], sentHere = [], machine = 'all', hidden = [], nowMs, seen = null, staleMs = STALE_MS, switchShownMs = SWITCH_SHOWN_MS } = input;
     if (boards === null || boards === undefined) return emptyModel(nowMs);
     const computers = computerStates(boards, nowMs, staleMs);
     const staleOf = (m) => computers.find((c) => c.machine === m).stale;
@@ -678,6 +709,8 @@
     }
     const repos = [...byRepo.keys()].sort().map((repo) => ({ repo, runs: byRepo.get(repo) }));
     const counts = countsOf(kept);
+    const shown = kept.filter((r) => !hidden.includes(r.repo));
+    const repoChips = repoChipsOf(kept, hidden);
     const unsent = keptQuestions.filter((q) => !q.sent);
     const state = allRuns.length === 0 && questions.length === 0 ? 'empty' : unsent.length === 0 ? 'clear' : 'waiting';
     return {
@@ -688,9 +721,11 @@
       questions: keptQuestions,
       count: unsent.length,
       oldestMinutes: unsent.length === 0 ? null : minutesSince(unsent[0].since, nowMs),
-      runs: { stopped, repos, shown: kept.length, total: allRuns.length, repoCount: repos.length },
+      runs: { stopped, repos, shown: shown.length, total: allRuns.length, repoCount: repos.length },
       counts,
-      groups: groupsOf(kept, counts),
+      groups: groupsOf(shown, countsOf(shown)),
+      repoChips,
+      hiddenLine: hiddenLineOf(repoChips, kept),
       allRuns,
       accounts: { cards: accountCards(boards, machine, nowMs), lines: accountLines(boards, machine, nowMs, switchShownMs) },
       since: sinceOf(allRuns, seen, nowMs),

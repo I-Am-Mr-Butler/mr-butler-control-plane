@@ -453,10 +453,11 @@
     const stage = `Stage ${r.stageIndex + 1} of 6, ${r.stageTitle}${r.live === 'off' ? ', stopped' : ''}`;
     const summary = node('summary', '', '', [
       span('dot'),
-      span('rt', r.title),
+      node('span', 'rt', '', (r.number === null ? [] : [span('no', `#${r.number}`)]).concat([span('', r.title)])),
       span('age', Model.ageText(r.minutes)),
       node('span', 'rnow', '', r.pills.map(pillNode).concat([span('', r.now)])),
       node('span', 'strip', '', r.strip.map((c) => node('i', c)), { attrs: { role: 'img', 'aria-label': stage } }),
+      node('span', 'stg', r.stageLine, [], { attrs: { 'aria-hidden': 'true' } }),
       span('tap'),
     ]);
     return node('details', 'run', '', [summary, runDetail(r, ui)], {
@@ -495,11 +496,25 @@
     });
   }
 
+  function repoNodes(model) {
+    const allShown = model.repoChips.every((c) => !c.hidden);
+    const chips = [button('chip', 'All', 'allRepos', null, { 'aria-pressed': String(allShown) })].concat(
+      model.repoChips.map((c) =>
+        node('button', `chip${c.hidden ? ' off' : ''}`, c.repo, [node('b', '', String(c.count))], { attrs: { type: 'button', 'aria-pressed': String(!c.hidden) }, on: onClick('repo', c.repo) }),
+      ),
+    );
+    const out = [node('div', 'chips', '', chips, { attrs: { role: 'group', 'aria-label': 'Which repos' } })];
+    if (model.hiddenLine) out.push(para('hid', model.hiddenLine));
+    return out;
+  }
+
   function groupsMain(model, ui) {
-    const heading = model.machine === 'all' ? `All ${model.counts.all} runs` : `${model.runs.shown} of ${model.runs.total} runs, on the ${model.machine}`;
+    let heading = `All ${model.counts.all} runs`;
+    if (model.machine !== 'all') heading = `${model.runs.shown} of ${model.runs.total} runs, on the ${model.machine}`;
+    else if (model.runs.shown !== model.counts.all) heading = `${model.runs.shown} of ${model.runs.total} runs`;
     return node('main', 'runs', '', [
       node('div', 'runs-head', '', [node('h2', '', heading, [], { attrs: { id: 'shown' } }), span('small sub', 'tap a group, then a run')]),
-    ].concat(model.groups.map((g) => groupNode(g, ui))), { attrs: { 'aria-label': 'Runs' } });
+    ].concat(repoNodes(model), model.groups.map((g) => groupNode(g, ui))), { attrs: { 'aria-label': 'Runs' } });
   }
 
   function boardScreen(model, ui) {
@@ -606,6 +621,7 @@
       updatedAt: null,
       toolsLine: null,
       pictures: {},
+      hidden: [],
       pollSeconds: Math.round(config.pollMs / 1000),
     };
     const pictureShas = {};
@@ -630,6 +646,7 @@
         pending: state.pending,
         sentHere: state.sentHere,
         machine: ui.machine,
+        hidden: ui.hidden,
         nowMs: now(),
         seen: state.seen,
         staleMs: config.staleMs,
@@ -697,6 +714,11 @@
     function saveSeen() {
       if (!state.boards) return;
       storage.setItem(config.seenName, JSON.stringify(Model.seenSnapshot(currentModel(), now())));
+    }
+
+    function setHidden(repos) {
+      ui.hidden = repos;
+      storage.setItem(config.hiddenName, JSON.stringify(repos));
     }
 
     function schedule() {
@@ -887,6 +909,11 @@
 
     const actions = {
       openGroup(key) {
+        if (key === 'over' && state.model) {
+          const stopped = new Set(state.model.allRuns.filter((r) => r.live === 'off' && (ui.machine === 'all' || r.machine === ui.machine)).map((r) => r.repo));
+          const left = ui.hidden.filter((repo) => !stopped.has(repo));
+          if (left.length !== ui.hidden.length) setHidden(left);
+        }
         ui.openDetails[`grp:${key}`] = true;
         draw(true);
         scrollToTarget(`g-${key}`);
@@ -913,6 +940,14 @@
         state.lastTree = null;
         draw(true);
         tick();
+      },
+      repo(name) {
+        setHidden(ui.hidden.includes(name) ? ui.hidden.filter((r) => r !== name) : ui.hidden.concat(name));
+        draw(true);
+      },
+      allRepos() {
+        setHidden([]);
+        draw(true);
       },
       machine(value) {
         ui.machine = value;
@@ -1005,6 +1040,12 @@
         state.seen = JSON.parse(storage.getItem(config.seenName));
       } catch (e) {
         state.seen = null;
+      }
+      try {
+        const saved = JSON.parse(storage.getItem(config.hiddenName));
+        if (Array.isArray(saved)) ui.hidden = saved;
+      } catch (e) {
+        ui.hidden = [];
       }
       window.addEventListener('pagehide', saveSeen);
       document.addEventListener('visibilitychange', () => {

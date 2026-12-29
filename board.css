@@ -146,6 +146,11 @@ input[type=text], input[type=password] { font: inherit; min-height: 44px; paddin
 .runs { display: grid; gap: var(--ds-space-3); }
 .runs-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--ds-space-2); margin-bottom: var(--ds-space-1); }
 .runs-head h2 { font-size: var(--fs-lead); }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 14px; border-radius: 22px; border: 1px solid var(--ds-text-tertiary); font-size: 15px; font-weight: 700; }
+.chip[aria-pressed=true], .chip[aria-pressed=true]:hover { background: var(--ds-navy); border-color: var(--ds-navy); color: var(--ds-surface); }
+.chip.off { color: var(--ds-text-tertiary); opacity: .45; }
+.hid { font-size: var(--fs-small); color: var(--ds-text-secondary); }
 .grp { background: var(--ds-surface); border: 1px solid var(--ds-border); border-radius: var(--ds-radius-card); overflow: hidden; scroll-margin-top: var(--ds-space-3); }
 .grp > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px var(--ds-space-3); align-items: center; padding: var(--ds-space-3) var(--ds-space-4); min-height: 64px; }
 .grp > summary .gname { font-family: var(--ds-font-display); font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
@@ -174,10 +179,12 @@ input[type=text], input[type=password] { font: inherit; min-height: 44px; paddin
 .run[data-live="done"] > summary .dot { background: var(--ds-border); }
 .run > summary .rt { font-weight: 700; font-size: 16px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .run[open] > summary .rt { -webkit-line-clamp: unset; display: block; }
+.run > summary .no { display: inline-block; font-family: var(--ds-font-mono); font-size: 14px; font-weight: 700; line-height: 1; color: var(--ds-steel); background: var(--ds-info-bg); border-radius: 6px; padding: 3px 6px; margin-right: 6px; vertical-align: 2px; }
 .run > summary .age { font-size: var(--fs-small); color: var(--ds-text-secondary); text-align: right; white-space: nowrap; padding-top: 2px; }
 .run > summary .rnow { grid-column: 2 / 4; font-size: 15px; color: var(--ds-text-secondary); display: flex; flex-wrap: wrap; gap: var(--ds-space-1) var(--ds-space-2); align-items: center; }
 .rnow .bad { color: var(--ds-danger-text); font-weight: 700; }
 .run > summary .strip { grid-column: 2 / 4; }
+.run > summary .stg { grid-column: 2 / 4; font-size: var(--fs-small); font-weight: 700; color: var(--ds-text-secondary); }
 .run > summary .tap { grid-column: 2 / 4; font-size: var(--fs-small); color: var(--ds-steel); font-weight: 600; }
 .run > summary .tap::before { content: "Tap for details"; }
 .run[open] > summary .tap::before { content: "Tap to close"; }
