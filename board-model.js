@@ -11,6 +11,14 @@
   const STAGE_TITLES = ['Planning', 'Queued', 'Building', 'Review', 'Ready', 'Merged'];
   const STAGE_NAMES = ['Planning', 'Queued', 'Building', 'Review', 'Ready for your OK to merge', 'Merged'];
   const STALE_MS = 1200000;
+  const OUTAGE_GONE_MS = 43200000;
+  const OUTAGE_WORDS = {
+    busy: 'the computer was too busy',
+    'no-answer': 'GitHub did not answer in time',
+    'sign-in': 'GitHub wanted a sign-in on that computer',
+    'no-connection': 'the computer could not connect to GitHub',
+  };
+  const OTHER_OUTAGE_WORDS = 'git gave an error, which is in the sync log on that computer';
   const SWITCH_SHOWN_MS = 600000;
   const FABLE_OLD_MS = 1800000;
   const SENT_TO = 'web board';
@@ -525,7 +533,7 @@
   function computerStates(boards, nowMs, staleMs) {
     return MACHINES.map((machine) => {
       const board = boards[machine];
-      if (!board) return { machine, status: 'missing', stale: false, at: null, lines: [`The ${machine} has not reported yet.`] };
+      if (!board) return { machine, status: 'missing', stale: false, at: null, outageLine: '', lines: [`The ${machine} has not reported yet.`] };
       const atMs = Date.parse(board.at);
       const lines = [];
       let status = 'ok';
@@ -541,7 +549,14 @@
         const count = (board.runs || []).length;
         lines.push(`The ${machine} has not reported for ${minutes} minutes. Its ${count} ${plural(count, 'run', 'runs')} below show what it last said at ${clockText(atMs)}. Answers you send to ${machine} runs wait on GitHub until it is back.`);
       }
-      return { machine, status, stale, at: board.at, lines };
+      let outageLine = '';
+      const outage = board.outage;
+      if (outage && nowMs - Date.parse(outage.to) < OUTAGE_GONE_MS) {
+        const words = OUTAGE_WORDS[outage.reason] || OTHER_OUTAGE_WORDS;
+        outageLine = `The ${machine} could not reach GitHub from ${clockText(Date.parse(outage.from))} to ${clockText(Date.parse(outage.to))}: ${words}.`;
+        lines.push(outageLine);
+      }
+      return { machine, status, stale, at: board.at, outageLine, lines };
     });
   }
 

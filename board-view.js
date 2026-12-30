@@ -132,12 +132,14 @@
       const oldest = Math.min(...model.computers.map((c) => Date.parse(c.at)));
       reported = `Both computers reported ${Model.ageText(Math.max(0, Math.floor((model.nowMs - oldest) / 60000)))} ago.`;
     }
-    return node('section', 'lone', '', [
+    const lone = node('section', 'lone', '', [
       node('h1', '', 'No runs are open'),
       para('', 'Neither computer has a run going, so nothing can wait on you. Start one from a supervisor session.'),
       node('div', 'row', '', [span('cmd', 'supervisor <repo>'), button('', 'Copy command', 'copyText', { id: 'command', text: 'supervisor <repo>' })]),
       para('small', reported),
     ]);
+    const banners = model.computers.filter((c) => c.outageLine).map((c) => node('div', 'banner', '', [para('', c.outageLine)], { attrs: { role: 'alert' } }));
+    return banners.length === 0 ? lone : node('div', '', '', [lone].concat(banners));
   }
 
   function accountBand(accounts, ui) {
