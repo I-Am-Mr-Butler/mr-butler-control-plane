@@ -22,6 +22,7 @@
   const SWITCH_SHOWN_MS = 600000;
   const FABLE_OLD_MS = 1800000;
   const SENT_TO = 'web board';
+  const TAP_LABELS = { start: 'Start', pause: 'Pause', resume: 'Resume' };
   const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
   const plural = (n, one, many) => (n === 1 ? one : many);
@@ -101,25 +102,51 @@
     return { record };
   }
 
-  function buildPause(item, machine, date, hex4) {
-    if (!item || item.kind !== 'question' || !item.slug) return { error: 'That button does not fit this item.' };
+  function tapRecord(run, kind, machine, date, hex4) {
     const id = 'a' + date.toISOString().replace(/[-:T]/g, '').slice(0, 14) + '-' + hex4;
-    const record = {
+    return {
       id,
-      item: `${item.repo}/${item.slug}#pause`,
-      kind: 'pause',
-      repo: item.repo,
-      slug: item.slug,
+      item: `${run.repo}/${run.slug}#${kind}`,
+      kind,
+      repo: run.repo,
+      slug: run.slug,
       qid: null,
       pick: null,
       words: null,
       head: null,
-      label: 'Pause',
+      label: TAP_LABELS[kind],
       at: date.toISOString(),
       machine: SENT_TO,
       for: machine,
     };
-    return { record };
+  }
+
+  function buildPause(item, machine, date, hex4) {
+    if (!item || item.kind !== 'question' || !item.slug) return { error: 'That button does not fit this item.' };
+    return { record: tapRecord(item, 'pause', machine, date, hex4) };
+  }
+
+  function buildControl(run, kind, date, hex4) {
+    if (!run || !run.controls.buttons.includes(kind)) return { error: 'That button does not fit this item.' };
+    return { record: tapRecord(run, kind, run.machine, date, hex4) };
+  }
+
+  function controlsOf(run, machine, pending, sentHere) {
+    const none = { buttons: [], sent: '', going: '' };
+    if (run.live === 'off' || run.live === 'done') return none;
+    const paused = run.isPaused === true;
+    const counts = { start: run.stage === 'queued', pause: !paused, resume: paused };
+    const onItsWay = (kind) => {
+      const item = `${run.repo}/${run.slug}#${kind}`;
+      return run[`${kind}Sent`] === true || pending.concat(sentHere).some((p) => p.machine === machine && p.item === item);
+    };
+    const sent = Object.keys(TAP_LABELS).find((kind) => counts[kind] && onItsWay(kind));
+    if (sent) return { buttons: [], sent: `${TAP_LABELS[sent]} sent · waiting for the ${machine}`, going: sent };
+    if (paused) return { buttons: typeof run.resumeSent === 'boolean' ? ['resume'] : [], sent: '', going: '' };
+    const buttons = [];
+    if (typeof run.startSent === 'boolean' && run.live === 'on' && run.stage === 'queued' && !run.waitsFor) buttons.push('start');
+    if (typeof run.pauseSent === 'boolean') buttons.push('pause');
+    return { buttons, sent: '', going: '' };
   }
 
   function stageIndexOf(stage) {
@@ -269,7 +296,7 @@
       if (ask.askKey !== null) return ASK_WORDS[ask.askKind] || 'Waiting for your answer';
       return ask.answered ? `Answer sent. Waiting for the ${machine} to pick it up.` : 'Waiting for your answer';
     }
-    if (run.live === 'paused') return 'On hold until you say start';
+    if (run.live === 'paused') return 'On hold until you resume it';
     if (run.live !== 'on') return '';
     if (run.stage === 'queued') return run.waitsFor ? capital(String(run.waitsFor.label || '')) : 'Waiting for a free spot to start';
     if (run.stage === 'ready to merge') return 'Waiting its turn to merge';
@@ -291,13 +318,22 @@
     return '';
   }
 
-  function nextOf(run, ask, machine) {
+  function pausedNext(run, controls, machine) {
+    if (controls.buttons.includes('resume')) {
+      return run.stage === 'queued' ? 'press Resume this run below, and it goes back in line to start.' : 'press Resume this run below, and it goes on from where it stopped.';
+    }
+    if (controls.going === 'resume') return `it goes on once the ${machine} takes your Resume.`;
+    return 'it goes on when you tell its supervisor to start it.';
+  }
+
+  function nextOf(run, ask, machine, controls) {
     if (run.live === 'on') return ON_NEXT[run.stage] ? { label: 'Next:', text: ON_NEXT[run.stage] } : null;
     if (run.live === 'you') {
+      if (controls.buttons.includes('resume')) return { label: 'Next:', text: 'it stays on hold until you press Resume this run below, even after you answer.' };
       if (ask.answered) return { label: 'Next:', text: `the run goes on once the ${machine} takes your answer.` };
       return { label: 'Next:', text: YOU_NEXT[run.stage] || 'answer the card at the top, and the run goes on.' };
     }
-    if (run.live === 'paused') return { label: 'Next:', text: 'it goes on when you tell its supervisor to start it.' };
+    if (run.live === 'paused') return { label: 'Next:', text: pausedNext(run, controls, machine) };
     if (run.live === 'off') {
       const status = run.status || {};
       if (!run.attach) return { label: 'What you can do:', text: `ask the supervisor on the ${machine} what happened.` };
@@ -379,7 +415,7 @@
   }
 
   function runView(run, board, machine, ctx) {
-    const { nowMs, sentItems, stale, boardAtMs, questions } = ctx;
+    const { nowMs, sentItems, stale, boardAtMs, questions, pending, sentHere } = ctx;
     const ask = askOf(run, machine, questions || []);
     const n = minutesSince(run.since, nowMs) ?? 0;
     const idx = stageIndexOf(run.stage);
@@ -421,6 +457,7 @@
     }
 
     const strip = STAGES.map((_, i) => (i < idx ? 'done' : i === idx ? mark : ''));
+    const controls = controlsOf(run, machine, pending, sentHere);
     const base = run.number === null || run.number === undefined ? machine : `#${run.number} · ${machine}`;
     return {
       key: `${run.key}@${machine}`,
@@ -450,7 +487,7 @@
       now: nowWords(run, ask, machine),
       ...ask,
       explain: explainOf(run, last),
-      next: nextOf(run, ask, machine),
+      next: nextOf(run, ask, machine, controls),
       health: healthOf(run, ask, machine, n, worker, nowMs),
       ci: run.progress && run.progress.ci ? `Test run on GitHub: ${run.progress.ci.done} of ${run.progress.ci.total} checks done · ${run.progress.ci.minutes} min so far · ${run.progress.ci.failed > 0 ? `${run.progress.ci.failed} failed` : 'none failed'}` : '',
       who: whoOf(run, nowMs),
@@ -458,6 +495,7 @@
       what: run.plainWhat || '',
       tech: techOf(run, machine, idx),
       attach: run.attach || '',
+      controls,
     };
   }
 
@@ -711,7 +749,7 @@
       if (!board) continue;
       const sentItems = questions.filter((q) => q.machine === m && q.sent);
       const stale = staleOf(m);
-      for (const run of board.runs || []) allRuns.push(runView(run, board, m, { nowMs, sentItems, stale, boardAtMs: Date.parse(board.at), questions }));
+      for (const run of board.runs || []) allRuns.push(runView(run, board, m, { nowMs, sentItems, stale, boardAtMs: Date.parse(board.at), questions, pending, sentHere }));
     }
     const kept = machine === 'all' ? allRuns : allRuns.filter((r) => r.machine === machine);
     const keptQuestions = machine === 'all' ? questions : questions.filter((q) => q.machine === machine);
@@ -757,13 +795,16 @@
     const kept = [];
     for (const e of sentHere) {
       const board = boards && boards[e.machine];
-      if (e.item.endsWith('#pause')) {
-        const runKey = e.item.slice(0, -'#pause'.length);
+      const tap = Object.keys(TAP_LABELS).find((kind) => e.item.endsWith(`#${kind}`));
+      if (tap) {
+        const runKey = e.item.slice(0, -`#${tap}`.length);
         const onBranch = pending.some((p) => p.machine === e.machine && p.item === e.item);
         const run = board ? (board.runs || []).find((r) => `${r.repo}/${r.slug}` === runKey) : null;
-        if (board && (!run || run.isPaused === true)) continue;
-        if (onBranch || (run && run.pauseSent === true)) kept.push({ ...e, seenOnBranch: true });
+        const moved = { start: (r) => r.stage !== 'queued', pause: (r) => r.isPaused === true, resume: (r) => r.isPaused === false };
+        if (board && (!run || moved[tap](run))) continue;
+        if (onBranch || (run && run[`${tap}Sent`] === true)) kept.push({ ...e, seenOnBranch: true });
         else if (e.seenOnBranch && run) continue;
+        else if (run && Date.parse(board.at) > Date.parse(e.at)) continue;
         else kept.push({ ...e });
         continue;
       }
@@ -788,6 +829,7 @@
     minutesSince,
     buildAnswer,
     buildPause,
+    buildControl,
     groupOf,
     mergeBoards,
     seenSnapshot,

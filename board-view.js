@@ -20,6 +20,7 @@
   const SUMMARY_WORDS = { gate1: 'Gate 1 · plan', gate2: 'Gate 2 · merge', mock: 'Quick look' };
   const KIND_WORDS = { gate1: 'Gate 1', gate2: 'Gate 2', mock: 'quick look', question: 'question', own: 'question', waiting: 'waiting' };
   const NUMBER_WORDS = { 2: 'two' };
+  const CONTROL_BUTTONS = { start: { cls: 'btn-go', text: 'Start this run' }, pause: { cls: '', text: 'Pause this run' }, resume: { cls: 'btn-go', text: 'Resume this run' } };
   const ALERTS_ON = 'Alerts are on for this device.';
   const ALERTS_BLOCKED = "Alerts are blocked for this page. Allow notifications for Crew board in this device's settings, then open the board again.";
   const ALERTS_NONE = 'This browser cannot get alerts.';
@@ -460,6 +461,16 @@
     });
   }
 
+  function controlsBlock(r, ui) {
+    const { buttons, sent } = r.controls;
+    if (buttons.length === 0 && !sent) return null;
+    const kids = [node('h4', '', 'Run controls')];
+    if (sent) kids.push(para('', sent));
+    else kids.push(node('div', 'controls', '', buttons.map((kind) => button(CONTROL_BUTTONS[kind].cls, CONTROL_BUTTONS[kind].text, 'control', { key: r.key, kind }))));
+    if (ui.errors && ui.errors[r.key]) kids.push(node('p', 'err', ui.errors[r.key], [], { attrs: { role: 'alert' } }));
+    return node('div', 'blk', '', kids);
+  }
+
   function runDetail(r, ui) {
     const kids = [];
     if (r.what) kids.push(node('div', 'blk', '', [node('h4', '', "What it's for"), para('', r.what)]));
@@ -468,6 +479,8 @@
       if (r.next) kids.push(node('p', 'next', '', [node('b', '', r.next.label), span('', ` ${r.next.text}`)]));
     }
     kids.push(node('div', 'blk', '', [node('h4', '', 'Anything wrong?'), para(`health ${r.health.tone}`, r.health.text)]));
+    const controls = controlsBlock(r, ui);
+    if (controls) kids.push(controls);
     if (r.ci) kids.push(para('ci', r.ci));
     if (r.who.length > 0) kids.push(whoBlock(r));
     const links = linksBlock(r, ui);
@@ -630,6 +643,7 @@
       lastTree: null,
       model: null,
       sending: new Set(),
+      tapped: new Map(),
       deferred: false,
       registration: null,
       senderKey: null,
@@ -695,9 +709,17 @@
       return unsent.find((q) => q.key === ui.openKey) || unsent[0] || null;
     }
 
+    function dropStaleTapErrors(model) {
+      for (const [key, kind] of state.tapped) {
+        const run = model.allRuns.find((r) => r.key === key);
+        if (ui.errors[key] && (!run || !run.controls.buttons.includes(kind))) delete ui.errors[key];
+      }
+    }
+
     function draw(force) {
       const model = currentModel();
       state.model = model;
+      dropStaleTapErrors(model);
       loadPictures(model);
       const tree = viewTree(model, ui);
       const json = JSON.stringify(tree);
@@ -1074,11 +1096,7 @@
       draw(true);
     }
 
-    async function pauseRun(key) {
-      const q = questionOf(key);
-      if (!q || !state.api) return;
-      if (state.sending.has(key)) return;
-      const built = Model.buildPause(q, q.machine, new Date(now()), hex4());
+    async function sendTap(key, machine, built) {
       if (built.error) {
         ui.errors[key] = built.error;
         draw(true);
@@ -1087,14 +1105,14 @@
       state.sending.add(key);
       let result;
       try {
-        result = await state.api.writeAnswer(q.machine, built.record);
+        result = await state.api.writeAnswer(machine, built.record);
       } finally {
         state.sending.delete(key);
       }
       if (result.ok) {
-        state.sentHere.push({ machine: q.machine, item: built.record.item, label: 'Pause', at: built.record.at, seenOnBranch: false });
+        state.sentHere.push({ machine, item: built.record.item, label: built.record.label, at: built.record.at, seenOnBranch: false });
         delete ui.errors[key];
-        showToast('Sent "Pause".');
+        showToast(`Sent "${built.record.label}".`);
         draw(true);
         return;
       }
@@ -1104,6 +1122,19 @@
       }
       ui.errors[key] = result.status === 0 ? 'Not sent: GitHub could not be reached. Try again.' : `Not sent: GitHub answered ${result.status}. Try again.`;
       draw(true);
+    }
+
+    async function pauseRun(key) {
+      const q = questionOf(key);
+      if (!q || !state.api || state.sending.has(key)) return;
+      await sendTap(key, q.machine, Model.buildPause(q, q.machine, new Date(now()), hex4()));
+    }
+
+    async function controlRun(key, kind) {
+      const run = state.model ? state.model.allRuns.find((r) => r.key === key) : null;
+      if (!run || !state.api || state.sending.has(key)) return;
+      state.tapped.set(key, kind);
+      await sendTap(key, run.machine, Model.buildControl(run, kind, new Date(now()), hex4()));
     }
 
     function typedId(key) {
@@ -1168,6 +1199,9 @@
       },
       pause(key) {
         return pauseRun(key);
+      },
+      control(payload) {
+        return controlRun(payload.key, payload.kind);
       },
       turnOnAlerts() {
         return turnOnAlerts();
