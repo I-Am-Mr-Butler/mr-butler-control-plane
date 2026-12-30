@@ -63,7 +63,7 @@
     const pick = press && press.pick !== undefined && press.pick !== null && press.pick !== '' ? String(press.pick) : null;
     const kind = item.kind;
     const isGate = GATE_KINDS.includes(kind);
-    const isAsk = kind === 'question' || kind === 'own';
+    const isAsk = kind === 'question' || kind === 'own' || kind === 'overturn';
     const doesNotFit = { error: 'That button does not fit this item.' };
     if (isGate) {
       if (pick === null || !GATE_PICKS.includes(pick)) return doesNotFit;
@@ -506,6 +506,27 @@
     return null;
   }
 
+  const isOverturnOf = (p, machine, item) => p.kind === 'overturn' && p.machine === machine && p.item === item;
+
+  function overturnSentFor(pick, machine, pending, sentHere) {
+    const match = (p) => isOverturnOf(p, machine, pick.item);
+    const here = pending.find(match) || sentHere.find(match);
+    if (here) return { label: here.label, waitsFor: `the ${machine}` };
+    if (pick.sent) return { label: pick.sent.label, waitsFor: pick.holder || 'the supervisor' };
+    return null;
+  }
+
+  function settledOf(boards, machine, pending, sentHere, nowMs) {
+    const picks = [];
+    for (const m of MACHINES) {
+      if (machine !== 'all' && machine !== m) continue;
+      for (const entry of (boards[m] && boards[m].settled) || []) {
+        picks.push({ ...entry, key: `${entry.item}@${m}`, machine: m, kind: 'overturn', minutes: minutesSince(entry.at, nowMs), sent: overturnSentFor(entry, m, pending, sentHere) });
+      }
+    }
+    return picks.sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  }
+
   function windowOf(win, nowMs, red, amber) {
     if (!isObject(win) || typeof win.percent !== 'number') return null;
     const percent = Math.round(win.percent);
@@ -604,6 +625,7 @@
       nowMs,
       computers: [],
       questions: [],
+      settled: [],
       count: 0,
       oldestMinutes: null,
       runs: { stopped: [], repos: [], shown: 0, total: 0, repoCount: 0 },
@@ -772,6 +794,7 @@
       machine,
       computers,
       questions: keptQuestions,
+      settled: settledOf(boards, machine, pending, sentHere, nowMs),
       count: unsent.length,
       oldestMinutes: unsent.length === 0 ? null : minutesSince(unsent[0].since, nowMs),
       runs: { stopped, repos, shown: shown.length, total: allRuns.length, repoCount: repos.length },
@@ -795,7 +818,19 @@
     const kept = [];
     for (const e of sentHere) {
       const board = boards && boards[e.machine];
-      const tap = Object.keys(TAP_LABELS).find((kind) => e.item.endsWith(`#${kind}`));
+      if (e.kind === 'overturn') {
+        if (!board) {
+          kept.push({ ...e });
+          continue;
+        }
+        const pick = (board.settled || []).find((x) => x.item === e.item);
+        if (!pick || pick.overturnedAt) continue;
+        if (pending.some((p) => isOverturnOf(p, e.machine, e.item)) || pick.sent) kept.push({ ...e, seenOnBranch: true });
+        else if (e.seenOnBranch || Date.parse(board.at) > Date.parse(e.at)) continue;
+        else kept.push({ ...e });
+        continue;
+      }
+      const tap =Object.keys(TAP_LABELS).find((kind) => e.item.endsWith(`#${kind}`));
       if (tap) {
         const runKey = e.item.slice(0, -`#${tap}`.length);
         const onBranch = pending.some((p) => p.machine === e.machine && p.item === e.item);

@@ -143,6 +143,8 @@ input[type=text], input[type=password] { font: inherit; min-height: 44px; paddin
 .next .ttl:hover { text-decoration-color: var(--ds-vivid); background: none; }
 .next .sum { display: block; margin-top: var(--ds-space-1); }
 .sent li { display: flex; flex-wrap: wrap; gap: var(--ds-space-2) var(--ds-space-4); align-items: center; justify-content: space-between; padding: var(--ds-space-2) 0; border-top: 1px solid var(--ds-border); font-size: var(--fs-small); }
+.settled > summary { min-height: 44px; }
+.settled li { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-2); padding: var(--ds-space-2) 0; border-top: 1px solid var(--ds-border); }
 .clear { background: var(--ds-surface); border: 1px solid var(--ds-border); border-radius: var(--ds-radius-card); padding: clamp(var(--ds-space-5), 2vw, calc(var(--ds-space-8) * 1.25)); display: grid; gap: var(--ds-space-3); }
 .clear h2 { font-size: var(--fs-head); color: var(--ds-steel); }
 .runs { display: grid; gap: var(--ds-space-3); }

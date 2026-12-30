@@ -32,6 +32,8 @@
     gate2: { approve: 'The pull request merges into main.', change: 'You type what to change. The crew fixes it before the merge and asks you again.', stop: '{who} ends. The pull request stays open.' },
     mock: { approve: 'The planner writes the plan for this look.', change: 'You type what to change. The picture is redrawn and you are asked again.', stop: '{who} ends. Nothing is built.' },
   };
+  const CREW_SETTLES = { 'code review': 'a code review result', 'fix round': 'a round of fixes', 'failed check': 'a failed test check', 'plan-review cap': 'a plan check' };
+  const WENT_AHEAD = 'You had not answered after 25 minutes, so it went with its own recommendation.';
   const MOCK_LEAD ='A rough picture of how the screen will look after this run. Nothing is built until you say yes.';
 
   function node(tag, cls, text, kids, extra) {
@@ -90,7 +92,8 @@
   }
 
   function inputIdOf(model, q) {
-    return `typed-${model.questions.indexOf(q)}`;
+    const at = model.questions.indexOf(q);
+    return `typed-${at >= 0 ? at : model.questions.length + model.settled.indexOf(q)}`;
   }
 
   function onClick(name, payload) {
@@ -384,6 +387,74 @@
     return node('li', '', '', [left, node('div', 'row', '', right)]);
   }
 
+  function pickedWords(p) {
+    const groups = p.groups || [];
+    if (groups.length === 1 && /^[A-Z]$/.test(p.pick)) {
+      const option = groups[0].options.find((o) => o.letter === p.pick);
+      if (option) return `The crew picked ${p.pick}: ${option.text}.`;
+    }
+    if (/^Q\d+ [A-Z](, Q\d+ [A-Z])*$/.test(p.pick)) return `The crew picked ${p.pick}.`;
+    return `The crew answered: ${p.pick}`;
+  }
+
+  function whyWords(why) {
+    if (why === 'go-ahead') return WENT_AHEAD;
+    return Object.hasOwn(CREW_SETTLES, why) ? `The crew settles questions about ${CREW_SETTLES[why]} without asking you.` : '';
+  }
+
+  function pickControls(model, ui, p) {
+    const groups = p.groups || [];
+    const picks = (ui.picks && ui.picks[p.key]) || {};
+    const kids = [];
+    if (groups.length === 1) {
+      kids.push(
+        node('div', 'opts', '', groups[0].options.filter((o) => o.letter !== p.pick).map((o) => optionButton(o, false, { on: onClick('press', { key: p.key, press: { pick: o.letter } }), attrs: { type: 'button' } }))),
+      );
+    } else if (groups.length > 1) {
+      groups.forEach((g, gi) => {
+        kids.push(node('h3', '', groupName(g, gi)));
+        kids.push(node('div', 'opts', '', g.options.map((o) => optionButton(o, false, { on: onClick('toggle', { key: p.key, group: gi, letter: o.letter }), attrs: { type: 'button', 'aria-pressed': String(picks[gi] === o.letter) } }))));
+      });
+      kids.push(button('btn-go', 'Send picks', 'sendPicks', p.key));
+    }
+    return kids.concat(typedNodes(model, ui, p, groups.length > 0 ? 'Or type your own answer' : 'Type your answer'));
+  }
+
+  function pickRow(model, ui, p) {
+    const hasRun = p.run !== null && p.run !== undefined;
+    const kids = [node('h3', '', p.title), para('mono sub', `${p.repo}${hasRun ? ` #${p.run}` : ''} · ${p.machine} · picked ${Model.agoWords(p.minutes)}`)];
+    if (p.context) kids.push(para('', p.context));
+    kids.push(para('', pickedWords(p)));
+    const why = whyWords(p.why);
+    if (why) kids.push(para('small sub', why));
+    if ((p.body || []).length > 0) {
+      const openKey = `s:${p.key}`;
+      kids.push(
+        node('details', 'fold', '', [node('summary', '', 'Read the full question')].concat(p.body.map((l) => para('', l))), {
+          open: !!(ui.openDetails && ui.openDetails[openKey]),
+          on: { toggle: ['details', openKey] },
+        }),
+      );
+    }
+    if (p.overturnedAt) kids.push(para('', `You changed it to: ${p.overturn}`));
+    else if (p.sent) kids.push(para('', `Sent ${p.sent.label} · waiting for ${p.sent.waitsFor}`));
+    else {
+      if (p.notTaken) kids.push(para('err', `Your change was not taken: ${p.notTaken}`));
+      pickControls(model, ui, p).forEach((x) => kids.push(x));
+      if (ui.errors && ui.errors[p.key]) kids.push(node('p', 'err', ui.errors[p.key], [], { attrs: { role: 'alert' } }));
+    }
+    return node('li', '', '', kids);
+  }
+
+  function settledFold(model, ui) {
+    const n = model.settled.length;
+    if (n === 0) return null;
+    return node('details', 'fold settled', '', [node('summary', '', `The crew answered ${n} ${Model.plural(n, 'question', 'questions')} for you`), node('ul', '', '', model.settled.map((p) => pickRow(model, ui, p)))], {
+      open: !!(ui.openDetails && ui.openDetails.settled),
+      on: { toggle: ['details', 'settled'] },
+    });
+  }
+
   function desk(model, ui) {
     const unsent = model.questions.filter((q) => !q.sent);
     const kids = [];
@@ -404,7 +475,9 @@
       const rows = sent.map((q) => node('li', '', '', [span('', `${q.sent.label} · ${shortTitle(q)} · waiting for ${q.sent.waitsFor}`)]));
       kids.push(node('section', 'sent', '', [node('h2', '', 'Sent', [], { attrs: { id: 'sent-h' } }), node('ul', '', '', rows, { attrs: { 'aria-live': 'polite' } })], { attrs: { id: 'sent', 'aria-labelledby': 'sent-h' } }));
     }
-    return node('aside', 'desk', '', kids, { attrs: { 'aria-label': 'Your inbox' } });
+    const fold = settledFold(model, ui);
+    if (fold) kids.push(fold);
+    return node('aside', 'desk', '', kids, { attrs: { id: 'desk', 'aria-label': 'Your inbox' } });
   }
 
   function pillNode(p) {
@@ -617,13 +690,14 @@
 
   function normalizeBoard(machine, parsed, nowMs) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { version: 1, machine, at: new Date(nowMs).toISOString(), error: 'the board file did not parse', workerList: 'unread', runs: [], inbox: [], accounts: null };
+      return { version: 1, machine, at: new Date(nowMs).toISOString(), error: 'the board file did not parse', workerList: 'unread', runs: [], inbox: [], accounts: null, settled: [] };
     }
     return Object.assign({}, parsed, {
       runs: Array.isArray(parsed.runs) ? parsed.runs : [],
       inbox: Array.isArray(parsed.inbox) ? parsed.inbox : [],
       error: parsed.error === undefined ? null : parsed.error,
       accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : null,
+      settled: Array.isArray(parsed.settled) ? parsed.settled : [],
     });
   }
 
@@ -738,8 +812,12 @@
       const keepId = focusId || (active && active.id) || null;
       focusId = null;
       const rootEl = document.getElementById('app');
+      const column = document.getElementById('desk');
+      const scrolled = column ? column.scrollTop : null;
       rootEl.textContent = '';
       mount(rootEl, tree, actions, document);
+      const redrawn = document.getElementById('desk');
+      if (redrawn && scrolled !== null) redrawn.scrollTop = scrolled;
       if (keepId) {
         const target = document.getElementById(keepId);
         if (target && typeof target.focus === 'function') {
@@ -843,7 +921,7 @@
           } catch (e) {
             record = null;
           }
-          if (record && typeof record.item === 'string') pending.push({ machine: m, item: record.item, label: typeof record.label === 'string' ? record.label : 'your answer' });
+          if (record && typeof record.item === 'string') pending.push({ machine: m, item: record.item, label: typeof record.label === 'string' ? record.label : 'your answer', kind: record.kind });
         }
       }
       return { boards, pending };
@@ -1055,7 +1133,7 @@
     }
 
     function questionOf(key) {
-      return state.model ? state.model.questions.find((q) => q.key === key) : null;
+      return state.model ? state.model.questions.find((q) => q.key === key) || state.model.settled.find((p) => p.key === key) : null;
     }
 
     async function press(key, pressed) {
@@ -1076,13 +1154,13 @@
         state.sending.delete(key);
       }
       if (result.ok) {
-        state.sentHere.push({ machine: q.machine, item: q.item, label: built.record.label, at: built.record.at, seenOnBranch: false });
+        state.sentHere.push({ machine: q.machine, item: q.item, kind: built.record.kind, label: built.record.label, at: built.record.at, seenOnBranch: false });
         delete ui.confirm[key];
         delete ui.typedOpen[key];
         delete ui.typed[key];
         delete ui.picks[key];
         delete ui.errors[key];
-        if (ui.openKey === key) ui.openKey = null;
+        if (ui.openKey === key && q.kind !== 'overturn') ui.openKey = null;
         showToast(`Sent "${built.record.label}".`);
         draw(true);
         return;
@@ -1091,7 +1169,7 @@
         refuseKey();
         return;
       }
-      ui.openKey = key;
+      if (q.kind !== 'overturn') ui.openKey = key;
       ui.errors[key] = result.status === 0 ? 'Not sent: GitHub could not be reached. Try again.' : `Not sent: GitHub answered ${result.status}. Try again.`;
       draw(true);
     }
@@ -1110,7 +1188,7 @@
         state.sending.delete(key);
       }
       if (result.ok) {
-        state.sentHere.push({ machine, item: built.record.item, label: built.record.label, at: built.record.at, seenOnBranch: false });
+        state.sentHere.push({ machine, item: built.record.item, kind: built.record.kind, label: built.record.label, at: built.record.at, seenOnBranch: false });
         delete ui.errors[key];
         showToast(`Sent "${built.record.label}".`);
         draw(true);
