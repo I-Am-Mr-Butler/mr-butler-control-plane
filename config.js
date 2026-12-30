@@ -8,6 +8,8 @@
     repo: 'claude-global',
     branch: 'decision-inbox',
     pageUrl: 'https://i-am-mr-butler.github.io/mr-butler-control-plane/',
+    senderPath: 'alerts/sender.json',
+    devicesPath: 'alerts/devices',
     apiBase: 'https://api.github.com',
     machines: Object.freeze(['PC', 'Mac']),
     pollMs: 10000,

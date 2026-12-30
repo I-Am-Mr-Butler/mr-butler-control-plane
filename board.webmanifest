@@ -1,0 +1,11 @@
+{
+  "name": "Crew board",
+  "short_name": "Crew board",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F1F1FA",
+  "theme_color": "#230F5D",
+  "icons": [{ "src": "board-icon.png", "sizes": "512x512", "type": "image/png" }]
+}

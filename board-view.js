@@ -20,6 +20,12 @@
   const SUMMARY_WORDS = { gate1: 'Gate 1 · plan', gate2: 'Gate 2 · merge', mock: 'Quick look' };
   const KIND_WORDS = { gate1: 'Gate 1', gate2: 'Gate 2', mock: 'quick look', question: 'question', own: 'question', waiting: 'waiting' };
   const NUMBER_WORDS = { 2: 'two' };
+  const ALERTS_ON = 'Alerts are on for this device.';
+  const ALERTS_BLOCKED = "Alerts are blocked for this page. Allow notifications for Crew board in this device's settings, then open the board again.";
+  const ALERTS_NONE = 'This browser cannot get alerts.';
+  const ALERTS_STEPS = ['1. Tap Share in Safari.', '2. Tap Add to Home Screen, then Add.', '3. Open Crew board from your Home Screen.', '4. Paste your board key there once.', '5. Tap Turn on alerts, then Allow.'];
+  const ALERTS_FIRST = 'Almost there. Tap Turn on alerts once more.';
+  const ALERTS_NOT_ON = 'Alerts are not on yet. Tap Turn on alerts and choose Allow.';
   const CHOICE_TIPS = {
     gate1: { approve: 'Building starts as soon as a spot is free.', change: 'You type what to change. The planner rewrites the plan and asks you again.', stop: '{who} ends. The plan is kept; nothing is built.' },
     gate2: { approve: 'The pull request merges into main.', change: 'You type what to change. The crew fixes it before the merge and asks you again.', stop: '{who} ends. The pull request stays open.' },
@@ -170,6 +176,25 @@
     return out;
   }
 
+  function alertsBlock(ui) {
+    const alerts = ui.alerts;
+    if (!alerts || !alerts.state) return [];
+    const kids = [];
+    if (alerts.state === 'off') kids.push(button('btn-go', 'Turn on alerts', 'turnOnAlerts', null));
+    else if (alerts.state === 'on') kids.push(para('', ALERTS_ON));
+    else if (alerts.state === 'blocked') kids.push(para('', ALERTS_BLOCKED));
+    else if (alerts.state === 'ios') {
+      kids.push(
+        node('details', 'fold', '', [node('summary', '', 'Get alerts on this iPhone')].concat(ALERTS_STEPS.map((s) => para('', s))), {
+          open: !!(ui.openDetails && ui.openDetails.alerts),
+          on: { toggle: ['details', 'alerts'] },
+        }),
+      );
+    } else kids.push(para('', ALERTS_NONE));
+    if (alerts.message) kids.push(node('p', alerts.error ? 'err' : '', alerts.message, [], { attrs: { role: 'status' } }));
+    return [node('div', 'alerts', '', kids)];
+  }
+
   function header(model, ui) {
     const n = model.count;
     const h1 = n === 0 ? 'Nothing needs you' : n === 1 ? '1 thing needs you' : `${n} things need you`;
@@ -196,7 +221,7 @@
     const line = ui.toolsLine ? ui.toolsLine : `Updated ${ui.updatedAt ? Model.clockText(ui.updatedAt) : ''}, checks every ${secs} seconds`;
     return node('header', `since${n === 0 ? ' calm' : ''}`, '', [
       node('div', 'ask', '', ask),
-      node('div', 'tools', '', [node('div', 'seg', '', seg, { attrs: { role: 'group', 'aria-label': 'Which computer' } }), span('', line)]),
+      node('div', 'tools', '', [node('div', 'seg', '', seg, { attrs: { role: 'group', 'aria-label': 'Which computer' } }), span('', line)].concat(alertsBlock(ui))),
     ]);
   }
 
@@ -604,12 +629,21 @@
       model: null,
       sending: new Set(),
       deferred: false,
+      registration: null,
+      senderKey: null,
+      senderRead: false,
+      alertsBusy: false,
+      alertsOwed: false,
+      scrollKey: url.searchParams.get('open'),
     };
+    const nav = window.navigator || {};
+    const pushSupported = !!(nav.serviceWorker && window.PushManager);
     const ui = {
       hasKey: false,
       keyAlert: null,
       machine: 'all',
-      openKey: null,
+      openKey: state.scrollKey,
+      alerts: { state: null, message: null, error: false },
       confirm: {},
       typedOpen: {},
       typed: {},
@@ -666,7 +700,10 @@
       const tree = viewTree(model, ui);
       const json = JSON.stringify(tree);
       document.title = ui.hasKey && model.count > 0 ? `(${model.count}) Crew board` : 'Crew board';
-      if (json === state.lastTree) return;
+      if (json === state.lastTree) {
+        scrollToAlerted(model);
+        return;
+      }
       const active = document.activeElement;
       if (!force && active && /^typed-\d+$/.test(active.id || '')) {
         state.deferred = true;
@@ -685,6 +722,16 @@
           target.focus();
           if (typeof target.setSelectionRange === 'function' && typeof target.value === 'string') target.setSelectionRange(target.value.length, target.value.length);
         }
+      }
+      scrollToAlerted(model);
+    }
+
+    function scrollToAlerted(model) {
+      if (!state.scrollKey) return;
+      const q = currentQuestion(model);
+      if (q && q.key === state.scrollKey) {
+        state.scrollKey = null;
+        scrollToTarget('now-card');
       }
     }
 
@@ -780,10 +827,16 @@
 
     async function tick() {
       if (!state.api) return;
+      let reread = false;
       try {
         const sha = await state.api.head();
         if (sha !== state.sha || state.boards === null) {
           const read = await readBoards(sha);
+          if (pushSupported) {
+            state.senderKey = senderKeyOf(await state.api.readText(config.senderPath, sha));
+            state.senderRead = true;
+          }
+          reread = true;
           state.boards = read.boards;
           state.pending = read.pending;
           state.sentHere = Model.settleSent(state.sentHere, read.pending, read.boards);
@@ -805,6 +858,160 @@
         draw();
       }
       schedule();
+      if (reread || state.alertsOwed) await checkAlerts();
+    }
+
+    function senderKeyOf(text) {
+      try {
+        const kept = JSON.parse(text);
+        return kept && typeof kept.publicKey === 'string' ? kept.publicKey : null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function base64UrlOf(buffer) {
+      return btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    function bytesOf(text) {
+      return Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+    }
+
+    async function phonePath(endpoint) {
+      const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint));
+      const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+      return `${config.devicesPath}/${hex.slice(0, 16)}.json`;
+    }
+
+    async function registerPhone(subscription) {
+      const { endpoint, keys } = subscription.toJSON();
+      return state.api.createFile(await phonePath(endpoint), { endpoint, keys, at: new Date(now()).toISOString() });
+    }
+
+    const blocked = () => !!(window.Notification && window.Notification.permission === 'denied');
+
+    function setAlerts(next) {
+      ui.alerts.state = next;
+      if (next === 'on') ui.alerts.message = null;
+      draw();
+    }
+
+    function tellAlerts(message, error) {
+      ui.alerts.message = message;
+      ui.alerts.error = error;
+      draw(true);
+    }
+
+    function writeFailed(result) {
+      if (result.keyRefused) {
+        refuseKey();
+        return;
+      }
+      tellAlerts(result.status === 0 ? 'Not sent: GitHub could not be reached. Try again.' : `Not sent: GitHub answered ${result.status}. Try again.`, true);
+    }
+
+    async function checkAlerts() {
+      const registration = state.registration;
+      if (!registration || !state.api || !state.senderRead) return;
+      state.alertsOwed = false;
+      try {
+        if (blocked()) {
+          setAlerts('blocked');
+          return;
+        }
+        const subscription = await registration.pushManager.getSubscription();
+        if (!subscription) {
+          setAlerts('off');
+          return;
+        }
+        const usedKey = subscription.options && subscription.options.applicationServerKey;
+        if (!usedKey || base64UrlOf(usedKey) !== state.senderKey) {
+          await subscription.unsubscribe().catch(() => false);
+          setAlerts('off');
+          return;
+        }
+        if ((await state.api.readText(await phonePath(subscription.endpoint), state.sha)) !== null) {
+          setAlerts('on');
+          return;
+        }
+        const result = await registerPhone(subscription);
+        if (result.keyRefused) refuseKey();
+        else setAlerts(result.ok ? 'on' : 'off');
+      } catch (e) {
+        state.alertsOwed = true;
+      }
+    }
+
+    async function makeSender() {
+      const subtle = window.crypto.subtle;
+      const pair = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+      const publicKey = base64UrlOf(await subtle.exportKey('raw', pair.publicKey));
+      const privateKey = await subtle.exportKey('jwk', pair.privateKey);
+      const result = await state.api.createFile(config.senderPath, { publicKey, privateKey });
+      if (!result.ok) {
+        writeFailed(result);
+        return;
+      }
+      state.senderKey = result.existing ? senderKeyOf(result.existing) : publicKey;
+      tellAlerts(ALERTS_FIRST, false);
+    }
+
+    async function subscribePhone() {
+      let subscription;
+      try {
+        subscription = await state.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytesOf(state.senderKey) });
+      } catch (e) {
+        if (blocked()) setAlerts('blocked');
+        else tellAlerts(ALERTS_NOT_ON, true);
+        return;
+      }
+      const result = await registerPhone(subscription);
+      if (result.ok) setAlerts('on');
+      else writeFailed(result);
+    }
+
+    async function turnOnAlerts() {
+      if (state.alertsBusy || !state.api || !state.registration) return;
+      state.alertsBusy = true;
+      ui.alerts.message = null;
+      try {
+        await (state.senderKey ? subscribePhone() : makeSender());
+      } finally {
+        state.alertsBusy = false;
+      }
+    }
+
+    function openAlerted(event) {
+      const open = event && event.data && event.data.open;
+      if (typeof open !== 'string') return undefined;
+      ui.openKey = open;
+      state.scrollKey = open;
+      if (ui.machine !== 'all' && !open.endsWith(`@${ui.machine}`)) ui.machine = 'all';
+      draw(true);
+      return tick();
+    }
+
+    function setUpAlerts() {
+      if (!pushSupported) {
+        const agent = String(nav.userAgent || '');
+        const apple = /iPhone|iPad|iPod/.test(agent) || (/Macintosh/.test(agent) && nav.maxTouchPoints > 1);
+        ui.alerts.state = apple ? 'ios' : 'none';
+        return Promise.resolve();
+      }
+      if (blocked()) ui.alerts.state = 'blocked';
+      const worker = nav.serviceWorker;
+      worker.addEventListener('message', openAlerted);
+      return worker
+        .register('sw.js')
+        .then(() => worker.ready)
+        .then(
+          (registration) => {
+            state.registration = registration;
+            return checkAlerts();
+          },
+          () => setAlerts('none'),
+        );
     }
 
     function hex4() {
@@ -920,6 +1127,7 @@
       },
       answer(key) {
         ui.openKey = key;
+        state.scrollKey = null;
         draw(true);
         scrollToTarget('now-card');
       },
@@ -959,8 +1167,12 @@
       pause(key) {
         return pauseRun(key);
       },
+      turnOnAlerts() {
+        return turnOnAlerts();
+      },
       open(payload) {
         ui.openKey = payload.key;
+        state.scrollKey = null;
         if (payload.mode === 'change') {
           ui.typedOpen[payload.key] = true;
           focusId = typedId(payload.key);
@@ -1052,9 +1264,9 @@
         if (document.visibilityState === 'hidden') saveSeen();
         schedule();
       });
+      const ready = setUpAlerts();
       draw();
-      if (state.api) return tick();
-      return Promise.resolve();
+      return Promise.all([state.api ? tick() : null, ready]);
     }
 
     return { start, tick, draw, press, actions, ui, state, apiBase: apiConfig.apiBase };

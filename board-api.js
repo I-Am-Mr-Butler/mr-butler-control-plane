@@ -94,7 +94,37 @@
       return failure;
     }
 
-    return { head, readText, readBlob, list, writeAnswer };
+    async function createFile(path, data) {
+      const url = `${repoUrl}/contents/${contentsPath(path)}`;
+      const body = JSON.stringify({
+        message: `inbox: web board ${path}`,
+        content: base64Of(JSON.stringify(data, null, 2) + '\n'),
+        branch: config.branch,
+      });
+      let res = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          res = await send('PUT', url, JSON_ACCEPT, body);
+        } catch (e) {
+          return { ok: false, status: 0 };
+        }
+        if (res.status === 200 || res.status === 201) return { ok: true };
+        if (res.status !== 409) break;
+      }
+      if (res.status === 409 || res.status === 422) {
+        try {
+          const existing = await readText(path, await head());
+          if (existing !== null) return { ok: true, existing };
+        } catch (e) {
+          return { ok: false, status: res.status };
+        }
+      }
+      const failure = { ok: false, status: res.status };
+      if (errorOf(res).kind === 'key') failure.keyRefused = true;
+      return failure;
+    }
+
+    return { head, readText, readBlob, list, writeAnswer, createFile };
   }
 
   return { createApi };
