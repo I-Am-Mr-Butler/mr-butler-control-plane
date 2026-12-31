@@ -144,7 +144,7 @@
     if (sent) return { buttons: [], sent: `${TAP_LABELS[sent]} sent · waiting for the ${machine}`, going: sent };
     if (paused) return { buttons: typeof run.resumeSent === 'boolean' ? ['resume'] : [], sent: '', going: '' };
     const buttons = [];
-    if (typeof run.startSent === 'boolean' && run.live === 'on' && run.stage === 'queued' && !run.waitsFor) buttons.push('start');
+    if (typeof run.startSent === 'boolean' && run.live === 'on' && run.stage === 'queued' && !run.waitsFor && !(run.waitReason && run.waitReason.kind === 'hold')) buttons.push('start');
     if (typeof run.pauseSent === 'boolean') buttons.push('pause');
     return { buttons, sent: '', going: '' };
   }
@@ -265,11 +265,34 @@
   };
   const ON_NEXT = {
     planning: 'the plan comes to you to approve.',
-    queued: 'building starts on its own when a spot frees up.',
     building: 'a reviewer reads the code.',
     'in review': 'when review passes and the GitHub tests pass, it comes to you to approve the merge.',
     'ready to merge': 'it comes to you to approve the merge.',
   };
+  const QUEUED_NEXT = {
+    run: 'building starts once that is done.',
+    hold: 'building starts once that is done.',
+    spot: 'building starts on its own when a spot frees up.',
+    ready: 'its supervisor starts it.',
+    stuck: 'tell its supervisor what to do about that run.',
+  };
+  const QUEUED_WAITING = { tone: 'good', text: 'Nothing wrong. Waiting in line is expected.' };
+  const QUEUED_HEALTH = {
+    run: QUEUED_WAITING,
+    hold: QUEUED_WAITING,
+    spot: QUEUED_WAITING,
+    ready: { tone: 'hold', text: 'Maybe. It can start now, but it has not started yet.' },
+    stuck: { tone: 'bad', text: 'Yes. It waits for a run that was stopped.' },
+  };
+  const QUEUED_UNKNOWN = { tone: 'hold', text: 'Cannot tell. The board could not work out why this run waits.' };
+
+  function waitOf(run) {
+    if (run.waitReason) return run.waitReason;
+    if (!run.waitsFor) return null;
+    const label = String(run.waitsFor.label || '');
+    return { kind: 'run', text: label, detail: `It changes some of the same files: ${(run.waitsFor.files || []).join(', ')}.` };
+  }
+
   const YOU_EXPLAIN = {
     queued: 'The planner finished. Nothing is built until you approve.',
     'ready to merge': 'Everything passed. It waits for your OK to merge.',
@@ -298,7 +321,10 @@
     }
     if (run.live === 'paused') return 'On hold until you resume it';
     if (run.live !== 'on') return '';
-    if (run.stage === 'queued') return run.waitsFor ? capital(String(run.waitsFor.label || '')) : 'Waiting for a free spot to start';
+    if (run.stage === 'queued') {
+      const why = waitOf(run);
+      return why ? capital(String(why.text || '')) : 'Cannot tell why it waits';
+    }
     if (run.stage === 'ready to merge') return 'Waiting its turn to merge';
     if (run.stage === 'planning' || run.stage === 'building' || run.stage === 'in review') return STEP_WORDS[run.step] || '';
     return '';
@@ -307,8 +333,8 @@
   function explainOf(run, last) {
     if (run.live === 'on') {
       if (run.stage === 'queued') {
-        if (run.waitsFor) return `Plan approved. It ${run.waitsFor.label}, which changes the same files: ${(run.waitsFor.files || []).join(', ')}.`;
-        return 'Plan approved. Waiting until fewer runs are building at once.';
+        const why = waitOf(run);
+        return `Plan approved. ${why ? why.detail : 'The board could not work out the build order.'}`;
       }
       return ON_EXPLAIN[run.stage] || '';
     }
@@ -327,7 +353,11 @@
   }
 
   function nextOf(run, ask, machine, controls) {
-    if (run.live === 'on') return ON_NEXT[run.stage] ? { label: 'Next:', text: ON_NEXT[run.stage] } : null;
+    if (run.live === 'on') {
+      const why = run.stage === 'queued' ? waitOf(run) : null;
+      const text = run.stage === 'queued' ? why && QUEUED_NEXT[why.kind] : ON_NEXT[run.stage];
+      return text ? { label: 'Next:', text } : null;
+    }
     if (run.live === 'you') {
       if (controls.buttons.includes('resume')) return { label: 'Next:', text: 'it stays on hold until you press Resume this run below, even after you answer.' };
       if (ask.answered) return { label: 'Next:', text: `the run goes on once the ${machine} takes your answer.` };
@@ -378,7 +408,11 @@
     if (run.live === 'paused') return { tone: 'hold', text: 'Nothing wrong. It is paused on purpose.' };
     if (run.live === 'done') return { tone: 'good', text: 'Finished. The change is in; the crew is clearing away its work folder.' };
     if ((run.status || {}).kind === 'stalled') return { tone: 'hold', text: `Maybe. Nothing has changed for ${n} min, and the worker list on the ${machine} was not read.` };
-    if (run.stage === 'queued' || run.stage === 'ready to merge') return { tone: 'good', text: 'Nothing wrong. Waiting in line is expected.' };
+    if (run.live === 'on' && run.stage === 'queued') {
+      const why = waitOf(run);
+      return { ...((why && QUEUED_HEALTH[why.kind]) || QUEUED_UNKNOWN) };
+    }
+    if (run.stage === 'queued' || run.stage === 'ready to merge') return { ...QUEUED_WAITING };
     if (worker) return { tone: 'good', text: `Nothing wrong. The ${worker.role} did something ${agoWords(minutesSince(worker.at, nowMs))}.` };
     return { tone: 'good', text: 'Nothing wrong.' };
   }
@@ -451,7 +485,8 @@
       said = `${worker.role}: "${worker.text}"${workerAge(worker, nowMs)}`;
     } else if (run.waitsFor) {
       const label = String(run.waitsFor.label || '');
-      said = `${label.charAt(0).toUpperCase()}${label.slice(1)}: ${(run.waitsFor.files || []).join(', ')}`;
+      const files = (run.waitsFor.files || []).join(', ');
+      said = `${label.charAt(0).toUpperCase()}${label.slice(1)}${files ? `: ${files}` : ''}`;
     } else if (board.workerList === 'unread') {
       said = `Worker list not read on the ${machine}`;
     }
