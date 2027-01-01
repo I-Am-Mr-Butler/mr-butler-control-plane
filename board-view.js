@@ -32,7 +32,7 @@
     gate2: { approve: 'The pull request merges into main.', change: 'You type what to change. The crew fixes it before the merge and asks you again.', stop: '{who} ends. The pull request stays open.' },
     mock: { approve: 'The planner writes the plan for this look.', change: 'You type what to change. The picture is redrawn and you are asked again.', stop: '{who} ends. Nothing is built.' },
   };
-  const CREW_SETTLES = { 'code review': 'a code review result', 'fix round': 'a round of fixes', 'failed check': 'a failed test check', 'plan-review cap': 'a plan check' };
+  const CREW_SETTLES = { 'code review': 'a code review result', 'fix round': 'a round of fixes', 'failed check': 'a failed test check', 'plan-review cap': 'a plan check', 'tool test': 'a tool test on this computer' };
   const WENT_AHEAD = 'You had not answered after 25 minutes, so it went with its own recommendation.';
   const TALK_NONE = 'No supervisor is listening right now.';
   const TALK_GONE = 'That supervisor stopped listening. Pick another one and send again.';
