@@ -22,6 +22,7 @@
   const SWITCH_SHOWN_MS = 600000;
   const FABLE_OLD_MS = 1800000;
   const SENT_TO = 'web board';
+  const MESSAGE_LIMIT = 2000;
   const TAP_LABELS = { start: 'Start', pause: 'Pause', resume: 'Resume' };
   const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -100,6 +101,56 @@
       for: machine,
     };
     return { record };
+  }
+
+  function buildMessage(target, words, date, hex4) {
+    const text = String(words || '').trim();
+    if (!text) return { error: 'Type a message before sending.' };
+    if (text.length > MESSAGE_LIMIT) return { error: 'A message holds at most 2000 characters.' };
+    const stamp = date.toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const record = {
+      id: `a${stamp}-${hex4}`,
+      item: `${target.repo}#m${stamp}`,
+      kind: 'message',
+      repo: target.repo,
+      slug: null,
+      qid: null,
+      pick: null,
+      words: text,
+      head: null,
+      label: 'Message',
+      at: date.toISOString(),
+      machine: SENT_TO,
+      for: target.machine,
+    };
+    return { record };
+  }
+
+  function talkOf(boards, machine, pending, sentHere, staleOf) {
+    const shown = MACHINES.filter((m) => machine === 'all' || machine === m);
+    const listening = [];
+    for (const m of MACHINES) {
+      const board = boards[m];
+      for (const repo of [...((board && !staleOf(m) && board.supervisors) || [])].sort()) listening.push({ key: `${repo}@${m}`, repo, machine: m });
+    }
+    const targets = listening.filter((t) => shown.includes(t.machine));
+    const found = new Map();
+    const add = (entry) => {
+      if (!found.has(entry.id)) found.set(entry.id, entry);
+    };
+    for (const m of shown) {
+      const board = boards[m];
+      for (const x of (board && board.messages) || []) {
+        const replies = Array.isArray(x.replies) ? x.replies : [];
+        add({ id: x.id, repo: x.repo, machine: m, words: x.words, at: x.at, replies, state: replies.length > 0 ? 'replied' : 'waiting' });
+      }
+    }
+    for (const p of pending.concat(sentHere)) {
+      if (p.kind !== 'message' || !p.id || !shown.includes(p.machine)) continue;
+      add({ id: p.id, repo: p.repo, machine: p.machine, words: p.words, at: p.at, replies: [], state: 'sent' });
+    }
+    const messages = [...found.values()].sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || (a.id < b.id ? 1 : -1));
+    return { targets, messages, listening };
   }
 
   function tapRecord(run, kind, machine, date, hex4) {
@@ -671,6 +722,7 @@
       allRuns: [],
       accounts: { cards: [], lines: [] },
       since: null,
+      talk: { targets: [], messages: [], listening: [] },
     };
   }
 
@@ -840,6 +892,7 @@
       allRuns,
       accounts: { cards: accountCards(boards, machine, nowMs), lines: accountLines(boards, machine, nowMs, switchShownMs) },
       since: sinceOf(allRuns, seen, nowMs),
+      talk: talkOf(boards, machine, pending, sentHere, staleOf),
     };
   }
 
@@ -862,6 +915,13 @@
         if (!pick || pick.overturnedAt) continue;
         if (pending.some((p) => isOverturnOf(p, e.machine, e.item)) || pick.sent) kept.push({ ...e, seenOnBranch: true });
         else if (e.seenOnBranch || Date.parse(board.at) > Date.parse(e.at)) continue;
+        else kept.push({ ...e });
+        continue;
+      }
+      if (e.kind === 'message') {
+        if (board && (board.messages || []).some((x) => x.id === e.id)) continue;
+        if (pending.some((p) => p.machine === e.machine && p.item === e.item)) kept.push({ ...e, seenOnBranch: true });
+        else if (board && (e.seenOnBranch || Date.parse(board.at) > Date.parse(e.at))) continue;
         else kept.push({ ...e });
         continue;
       }
@@ -898,6 +958,7 @@
     resetText,
     minutesSince,
     buildAnswer,
+    buildMessage,
     buildPause,
     buildControl,
     groupOf,

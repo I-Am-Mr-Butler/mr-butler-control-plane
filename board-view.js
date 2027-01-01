@@ -34,6 +34,9 @@
   };
   const CREW_SETTLES = { 'code review': 'a code review result', 'fix round': 'a round of fixes', 'failed check': 'a failed test check', 'plan-review cap': 'a plan check' };
   const WENT_AHEAD = 'You had not answered after 25 minutes, so it went with its own recommendation.';
+  const TALK_NONE = 'No supervisor is listening right now.';
+  const TALK_GONE = 'That supervisor stopped listening. Pick another one and send again.';
+  const TALK_APPROVALS = 'A message cannot approve a plan or a merge. Use the buttons on that card.';
   const MOCK_LEAD ='A rough picture of how the screen will look after this run. Nothing is built until you say yes.';
 
   function node(tag, cls, text, kids, extra) {
@@ -630,9 +633,69 @@
     ].concat(repoNodes(model), model.groups.map((g) => groupNode(g, ui))), { attrs: { 'aria-label': 'Runs' } });
   }
 
+  function agoOf(iso, model) {
+    const minutes = Model.minutesSince(iso, model.nowMs);
+    return minutes === null ? '' : Model.agoWords(minutes);
+  }
+
+  function messageNode(model, m) {
+    const kids = [para('words', m.words), para('small sub', `to ${m.repo} on the ${m.machine} · ${agoOf(m.at, model)}`)];
+    if (m.state === 'sent') kids.push(para('small sub', `Sent · waiting for the ${m.machine}`));
+    else if (m.state === 'waiting') kids.push(para('small sub', 'Waiting for the supervisor to reply'));
+    else for (const r of m.replies) kids.push(node('div', 'reply', '', [para('words', r.text), para('small sub', agoOf(r.at, model))]));
+    return node('li', '', '', kids);
+  }
+
+  function talkFold(model, ui) {
+    const { targets, messages } = model.talk;
+    const hasWords = !!(ui.msg && ui.msg.trim());
+    if (targets.length === 0 && messages.length === 0 && !hasWords && !(ui.errors && ui.errors.talk)) return null;
+    const newest = messages[0];
+    let line = 'Message the supervisor';
+    if (newest && newest.replies.length === 0) line += ' · waiting for a reply';
+    else if (newest) line += ` · replied ${agoOf(newest.replies[newest.replies.length - 1].at, model)}`;
+    const kids = [node('summary', '', line)];
+    const chosen = targets.find((t) => t.key === ui.msgTo);
+    const filtered = !chosen && hasWords ? model.talk.listening.find((t) => t.key === ui.msgTo) : undefined;
+    const gone = !!ui.msgTo && !chosen && !filtered && hasWords;
+    const picked = chosen || filtered || (gone ? undefined : targets[0]);
+    if (targets.length > (gone || filtered ? 0 : 1)) {
+      kids.push(node('div', 'talk-to', '', targets.map((t) => button('', `${t.repo} · ${t.machine}`, 'talkTo', t.key, { 'aria-pressed': String(t === picked) }))));
+    }
+    if (picked || gone) {
+      kids.push(
+        node('textarea', '', '', [], {
+          attrs: { id: 'msg-text', 'aria-label': 'Message the supervisor', placeholder: 'Type a message' },
+          value: ui.msg || '',
+          on: { input: ['typeMessage', picked ? picked.key : null] },
+        }),
+      );
+    }
+    if (picked) kids.push(node('div', 'talk-send', '', [button('btn-go', `Send to ${picked.repo} on the ${picked.machine}`, 'sendMessage', { repo: picked.repo, machine: picked.machine })]));
+    if (targets.length === 0 && !filtered) kids.push(para('', TALK_NONE));
+    if (gone) kids.push(node('p', 'err', TALK_GONE, [], { attrs: { role: 'alert' } }));
+    if (ui.errors && ui.errors.talk) kids.push(node('p', 'err', ui.errors.talk, [], { attrs: { role: 'alert' } }));
+    kids.push(para('small sub', TALK_APPROVALS));
+    if (messages.length > 0) kids.push(node('ul', 'msgs', '', messages.slice(0, 3).map((m) => messageNode(model, m))));
+    if (messages.length > 3) {
+      kids.push(
+        node('details', 'fold', '', [node('summary', '', 'Earlier messages'), node('ul', 'msgs', '', messages.slice(3).map((m) => messageNode(model, m)))], {
+          open: !!(ui.openDetails && ui.openDetails.earlier),
+          on: { toggle: ['details', 'earlier'] },
+        }),
+      );
+    }
+    return node('details', 'talk', '', [kids[0], node('div', 'talk-body', '', kids.slice(1))], {
+      open: !!(ui.openDetails && ui.openDetails.talk),
+      on: { toggle: ['details', 'talk'] },
+    });
+  }
+
   function boardScreen(model, ui) {
     const kids = [];
     kids.push(header(model, ui));
+    const talk = talkFold(model, ui);
+    if (talk) kids.push(talk);
     if (model.accounts.cards.length > 0) accountBand(model.accounts, ui).forEach((x) => kids.push(x));
     for (const c of model.computers) {
       if (c.lines.length > 0) kids.push(node('div', 'banner', '', c.lines.map((l) => para('', l)), { attrs: { role: 'alert' } }));
@@ -646,7 +709,7 @@
     const children = [];
     if (!view.hasKey) children.push(keyScreen(view));
     else if (model.state === 'loading') children.push(loadingScreen(view));
-    else if (model.state === 'empty') children.push(emptyScreen(model));
+    else if (model.state === 'empty') children.push(...[talkFold(model, view), emptyScreen(model)].filter(Boolean));
     else children.push(boardScreen(model, view));
     if (view.hasKey && view.toast) children.push(node('div', 'toast', view.toast, [], { attrs: { id: 'toast', role: 'status' } }));
     return node('div', '', '', children, { attrs: { id: 'board' } });
@@ -698,6 +761,8 @@
       error: parsed.error === undefined ? null : parsed.error,
       accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : null,
       settled: Array.isArray(parsed.settled) ? parsed.settled : [],
+      supervisors: Array.isArray(parsed.supervisors) ? parsed.supervisors : [],
+      messages: Array.isArray(parsed.messages) ? parsed.messages : [],
     });
   }
 
@@ -717,6 +782,7 @@
       lastTree: null,
       model: null,
       sending: new Set(),
+      unsent: null,
       tapped: new Map(),
       deferred: false,
       registration: null,
@@ -745,6 +811,8 @@
       updatedAt: null,
       toolsLine: null,
       pictures: {},
+      msg: '',
+      msgTo: null,
       hidden: [],
       pollSeconds: Math.round(config.pollMs / 1000),
     };
@@ -803,7 +871,7 @@
         return;
       }
       const active = document.activeElement;
-      if (!force && active && /^typed-\d+$/.test(active.id || '')) {
+      if (!force && active && /^(typed-\d+|msg-text)$/.test(active.id || '')) {
         state.deferred = true;
         return;
       }
@@ -921,7 +989,13 @@
           } catch (e) {
             record = null;
           }
-          if (record && typeof record.item === 'string') pending.push({ machine: m, item: record.item, label: typeof record.label === 'string' ? record.label : 'your answer', kind: record.kind });
+          if (record && typeof record.item === 'string') {
+            const entry = { machine: m, item: record.item, label: typeof record.label === 'string' ? record.label : 'your answer', kind: record.kind };
+            if (record.kind === 'message' && typeof record.id === 'string' && typeof record.repo === 'string' && typeof record.words === 'string') {
+              Object.assign(entry, { id: record.id, repo: record.repo, words: record.words, at: record.at });
+            }
+            pending.push(entry);
+          }
         }
       }
       return { boards, pending };
@@ -1174,7 +1248,7 @@
       draw(true);
     }
 
-    async function sendTap(key, machine, built) {
+    async function sendTap(key, machine, built, repeated) {
       if (built.error) {
         ui.errors[key] = built.error;
         draw(true);
@@ -1187,12 +1261,14 @@
       } finally {
         state.sending.delete(key);
       }
-      if (result.ok) {
-        state.sentHere.push({ machine, item: built.record.item, kind: built.record.kind, label: built.record.label, at: built.record.at, seenOnBranch: false });
+      if (result.ok || (repeated && result.status === 422)) {
+        const entry = { machine, item: built.record.item, kind: built.record.kind, label: built.record.label, at: built.record.at, seenOnBranch: false };
+        if (built.record.kind === 'message') Object.assign(entry, { id: built.record.id, repo: built.record.repo, words: built.record.words });
+        state.sentHere.push(entry);
         delete ui.errors[key];
         showToast(`Sent "${built.record.label}".`);
         draw(true);
-        return;
+        return true;
       }
       if (result.keyRefused) {
         refuseKey();
@@ -1213,6 +1289,27 @@
       if (!run || !state.api || state.sending.has(key)) return;
       state.tapped.set(key, kind);
       await sendTap(key, run.machine, Model.buildControl(run, kind, new Date(now()), hex4()));
+    }
+
+    async function sendMessage(named) {
+      if (!state.api || state.sending.has('talk')) return;
+      const target = currentModel().talk.listening.find((t) => t.repo === named.repo && t.machine === named.machine);
+      if (!target) {
+        ui.msgTo = `${named.repo}@${named.machine}`;
+        draw(true);
+        return;
+      }
+      const typed = ui.msg;
+      const kept = state.unsent;
+      const answered = !!kept && ((state.boards[kept.for] && state.boards[kept.for].messages) || []).some((m) => m.id === kept.id && (m.replies || []).length > 0);
+      const repeated = !!kept && !answered && kept.words === String(typed).trim() && kept.repo === target.repo && kept.for === target.machine;
+      const built = repeated ? { record: kept } : Model.buildMessage(target, typed, new Date(now()), hex4());
+      const sent = await sendTap('talk', target.machine, built, repeated);
+      state.unsent = !sent && built.record && String(ui.msg).trim() === built.record.words ? built.record : null;
+      if (sent && ui.msg === typed) {
+        ui.msg = '';
+        draw(true);
+      }
     }
 
     function typedId(key) {
@@ -1283,6 +1380,23 @@
       },
       turnOnAlerts() {
         return turnOnAlerts();
+      },
+      talkTo(key) {
+        ui.msgTo = key;
+        delete ui.errors.talk;
+        draw(true);
+      },
+      typeMessage(key, event) {
+        if (key && (!ui.msgTo || !(ui.msg && ui.msg.trim()))) ui.msgTo = key;
+        ui.msg = event && event.target ? event.target.value : '';
+        if (state.unsent && ui.msg.trim() !== state.unsent.words) state.unsent = null;
+        if (ui.errors.talk) {
+          delete ui.errors.talk;
+          draw();
+        }
+      },
+      sendMessage(named) {
+        return sendMessage(named);
       },
       open(payload) {
         ui.openKey = payload.key;
